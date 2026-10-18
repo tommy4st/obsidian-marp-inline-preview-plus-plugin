@@ -8,10 +8,93 @@ export function escapeHtml(str: string): string {
 }
 
 /**
+ * Extracts YouTube video ID from various URL formats (embed, watch, shorts, youtu.be, etc.).
+ */
+export function extractYouTubeVideoId(url: string): string | null {
+  if (!url) return null;
+  if (!/(?:youtube(?:-nocookie)?\.com|youtu\.be)/i.test(url)) return null;
+
+  const pathMatch = /(?:youtube(?:-nocookie)?\.com\/(?:embed|shorts|live|v)\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/i.exec(url);
+  if (pathMatch) return pathMatch[1];
+
+  const watchMatch = /[?&]v=([a-zA-Z0-9_-]{11})(?:[&?]|$)/i.exec(url);
+  if (watchMatch) return watchMatch[1];
+
+  const fallbackMatch = /(?:embed\/)([a-zA-Z0-9_-]+)/i.exec(url);
+  if (fallbackMatch) {
+    const id = fallbackMatch[1].replace(/[?#].*$/, '');
+    if (id) return id;
+  }
+
+  return null;
+}
+
+/**
+ * Replaces interactive <iframe> embeds (e.g. YouTube videos) with printable static
+ * placeholders. Chromium's print compositor can hang indefinitely on out-of-process
+ * iframes (OOPIF), and interactive embeds cannot play inside a PDF anyway.
+ */
+export function replaceEmbedIframes(html: string): string {
+  return html.replace(
+    /<iframe\b([^>]*?)(?:>(?:[\s\S]*?<\/iframe>)?|\/>)/gi,
+    (fullMatch, attrsStr) => {
+      const srcMatch = /\bsrc=(["'])(.*?)\1/i.exec(attrsStr);
+      const rawSrc = srcMatch ? srcMatch[2] : '';
+      if (!rawSrc) return fullMatch;
+
+      const titleMatch = /\btitle=(["'])(.*?)\1/i.exec(attrsStr);
+      const widthMatch = /\bwidth=(["'])(.*?)\1/i.exec(attrsStr);
+      const heightMatch = /\bheight=(["'])(.*?)\1/i.exec(attrsStr);
+      const styleMatch = /\bstyle=(["'])(.*?)\1/i.exec(attrsStr);
+
+      let linkUrl = rawSrc;
+      let thumbnailUrl = '';
+      const videoId = extractYouTubeVideoId(rawSrc);
+      if (videoId) {
+        linkUrl = `https://www.youtube.com/watch?v=${videoId}`;
+        const startMatch = /[?&](?:start|t)=([0-9]+)/i.exec(rawSrc);
+        if (startMatch) {
+          linkUrl += `&t=${startMatch[1]}s`;
+        }
+        thumbnailUrl = `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+      }
+
+      const title = titleMatch ? titleMatch[2] : (videoId ? 'YouTube Video' : 'Embedded Media');
+      const w = widthMatch ? (isNaN(Number(widthMatch[2])) ? widthMatch[2] : `${widthMatch[2]}px`) : '100%';
+      const h = heightMatch ? (isNaN(Number(heightMatch[2])) ? heightMatch[2] : `${heightMatch[2]}px`) : 'auto';
+      const existingStyle = styleMatch ? styleMatch[2] : '';
+
+      if (thumbnailUrl) {
+        return (
+          `<a class="marp-export-embed marp-export-youtube" href="${escapeHtml(linkUrl)}" target="_blank" style="display:inline-flex;position:relative;flex-direction:column;align-items:center;justify-content:center;box-sizing:border-box;border-radius:8px;overflow:hidden;background:#1a1a1a;width:${w};max-width:100%;height:${h};min-height:160px;text-align:center;text-decoration:none;color:#ffffff;box-shadow:0 4px 16px rgba(0,0,0,0.25);${existingStyle}">` +
+          `<img class="marp-export-thumb" src="${thumbnailUrl}" alt="${escapeHtml(title)}" style="position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;display:block;" crossorigin="anonymous" />` +
+          `<div style="position:absolute;top:0;left:0;width:100%;height:100%;background:linear-gradient(to top, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.2) 60%, rgba(0,0,0,0.4) 100%);pointer-events:none;"></div>` +
+          `<div style="position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;width:68px;height:48px;background:#ff0000;border-radius:12px;color:#ffffff;font-size:24px;box-shadow:0 4px 12px rgba(0,0,0,0.4);margin:auto;">▶</div>` +
+          `<div style="position:relative;z-index:2;width:100%;box-sizing:border-box;padding:8px 12px;display:flex;flex-direction:column;gap:2px;background:rgba(0,0,0,0.6);backdrop-filter:blur(4px);">` +
+          `<div style="font-weight:600;font-size:0.9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ffffff;">${escapeHtml(title)}</div>` +
+          `<div style="font-size:0.75em;color:#e0e0e0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(linkUrl)}</div>` +
+          `</div>` +
+          `</a>`
+        );
+      }
+
+      return (
+        `<a class="marp-export-embed" href="${escapeHtml(linkUrl)}" target="_blank" style="display:inline-flex;flex-direction:column;align-items:center;justify-content:center;box-sizing:border-box;border:2px dashed rgba(128,128,128,0.4);border-radius:8px;background:rgba(0,0,0,0.04);padding:1.5em;width:${w};max-width:100%;height:${h};min-height:120px;text-align:center;text-decoration:none;color:inherit;${existingStyle}">` +
+        `<div style="font-size:2em;line-height:1;margin-bottom:0.3em;opacity:0.8;">▶</div>` +
+        `<div style="font-weight:600;font-size:0.95em;margin-bottom:0.3em;">${escapeHtml(title)}</div>` +
+        `<div style="font-size:0.8em;color:#2980b9;text-decoration:underline;word-break:break-all;">${escapeHtml(linkUrl)}</div>` +
+        `</a>`
+      );
+    },
+  );
+}
+
+/**
  * Builds a standalone HTML document string with Marp's print CSS for webview printing.
  */
 export function buildExportHtml(html: string, css: string, title?: string): string {
   const docTitle = escapeHtml(title || 'Marp Slide Deck');
+  const printableHtml = replaceEmbedIframes(html);
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -22,7 +105,7 @@ export function buildExportHtml(html: string, css: string, title?: string): stri
   </style>
 </head>
 <body>
-  ${html}
+  ${printableHtml}
 </body>
 </html>`;
 }

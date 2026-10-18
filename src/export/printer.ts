@@ -27,7 +27,7 @@ export async function printHtmlToPdf(
   fullHtml: string,
   options: PrintPdfOptions = {},
 ): Promise<Uint8Array> {
-  const timeoutMs = options.timeoutMs ?? 30000;
+  const timeoutMs = options.timeoutMs ?? 60000;
   const qualityPreset = options.imageQuality ?? 'original';
   const optimization =
     qualityPreset !== 'original' ? QUALITY_PRESETS[qualityPreset] : null;
@@ -44,13 +44,20 @@ export async function printHtmlToPdf(
 
   document.body.appendChild(webview);
 
-  try {
+  let overallTimer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    overallTimer = setTimeout(() => {
+      reject(new Error(`PDF export timed out after ${Math.round(timeoutMs / 1000)} seconds`));
+    }, timeoutMs);
+  });
+
+  const printTask = (async (): Promise<Uint8Array> => {
     // Wait for the webview to complete its initial about/app load
     await new Promise<void>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      let initTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
         cleanup();
         reject(new Error('Timed out waiting for webview to initialize'));
-      }, timeoutMs);
+      }, 15000);
 
       const onDomReady = () => {
         cleanup();
@@ -64,9 +71,9 @@ export async function printHtmlToPdf(
       };
 
       const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
+        if (initTimer) {
+          clearTimeout(initTimer);
+          initTimer = null;
         }
         webview.removeEventListener('dom-ready', onDomReady);
         webview.removeEventListener('did-fail-load', onFail);
@@ -83,13 +90,20 @@ export async function printHtmlToPdf(
       document.close();
     `);
 
-    // Wait for initial images to finish loading
+    // Wait for initial images and fonts to finish loading (bounded by 6s timeout)
     await webview.executeJavaScript(`
-      Promise.all([
-        document.fonts ? document.fonts.ready : Promise.resolve(),
-        ...Array.from(document.images).map(img =>
-          img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })
-        )
+      Promise.race([
+        Promise.all([
+          document.fonts ? Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 4000))]) : Promise.resolve(),
+          ...Array.from(document.images).map(img =>
+            img.complete ? Promise.resolve() : new Promise(r => {
+              img.onload = r;
+              img.onerror = r;
+              setTimeout(r, 4000);
+            })
+          )
+        ]),
+        new Promise(r => setTimeout(r, 6000))
       ])
     `);
 
@@ -106,7 +120,7 @@ export async function printHtmlToPdf(
 
           function resizeImg(img) {
             if (!img.naturalWidth || !img.naturalHeight) return;
-            if (isSvg(img.src)) return;
+            if (isSvg(img.src) || img.src.includes('img.youtube.com')) return;
 
             const w = img.naturalWidth;
             const h = img.naturalHeight;
@@ -142,49 +156,70 @@ export async function printHtmlToPdf(
             const match = /url\\((['"]?)(.*?)\\1\\)/i.exec(styleAttr);
             if (!match) continue;
             const url = match[2];
-            if (isSvg(url) || url.startsWith('data:image/jpeg')) continue;
+            if (isSvg(url) || url.startsWith('data:image/jpeg') || url.includes('img.youtube.com')) continue;
 
-            await new Promise((resolve) => {
-              const temp = new Image();
-              temp.crossOrigin = 'anonymous';
-              temp.onload = () => {
-                try {
-                  const w = temp.naturalWidth;
-                  const h = temp.naturalHeight;
-                  if (w > maxDim || h > maxDim || quality < 1.0) {
-                    const scale = Math.min(1, maxDim / Math.max(w, h));
-                    const targetW = Math.max(1, Math.round(w * scale));
-                    const targetH = Math.max(1, Math.round(h * scale));
-                    const canvas = document.createElement('canvas');
-                    canvas.width = targetW;
-                    canvas.height = targetH;
-                    const ctx = canvas.getContext('2d');
-                    if (ctx) {
-                      ctx.drawImage(temp, 0, 0, targetW, targetH);
-                      const dataUrl = canvas.toDataURL('image/jpeg', quality);
-                      el.style.backgroundImage = 'url("' + dataUrl + '")';
+            await Promise.race([
+              new Promise((resolve) => {
+                const temp = new Image();
+                temp.crossOrigin = 'anonymous';
+                const timer = setTimeout(resolve, 3000);
+                temp.onload = () => {
+                  clearTimeout(timer);
+                  try {
+                    const w = temp.naturalWidth;
+                    const h = temp.naturalHeight;
+                    if (w > maxDim || h > maxDim || quality < 1.0) {
+                      const scale = Math.min(1, maxDim / Math.max(w, h));
+                      const targetW = Math.max(1, Math.round(w * scale));
+                      const targetH = Math.max(1, Math.round(h * scale));
+                      const canvas = document.createElement('canvas');
+                      canvas.width = targetW;
+                      canvas.height = targetH;
+                      const ctx = canvas.getContext('2d');
+                      if (ctx) {
+                        ctx.drawImage(temp, 0, 0, targetW, targetH);
+                        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+                        el.style.backgroundImage = 'url("' + dataUrl + '")';
+                      }
                     }
-                  }
-                } catch (e) {}
-                resolve();
-              };
-              temp.onerror = () => resolve();
-              temp.src = url;
-            });
+                  } catch (e) {}
+                  resolve();
+                };
+                temp.onerror = () => {
+                  clearTimeout(timer);
+                  resolve();
+                };
+                temp.src = url;
+              }),
+              new Promise(r => setTimeout(r, 3500))
+            ]);
           }
 
           // Ensure updated images have settled
-          await Promise.all(
-            Array.from(document.images).map(img =>
-              img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })
-            )
-          );
+          await Promise.race([
+            Promise.all(
+              Array.from(document.images).map(img =>
+                img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; setTimeout(r, 2000); })
+              )
+            ),
+            new Promise(r => setTimeout(r, 3000))
+          ]);
         })()
       `);
     }
 
     // Ensure fonts and layouts are settled
-    await webview.executeJavaScript(`document.fonts ? document.fonts.ready : Promise.resolve()`);
+    await webview.executeJavaScript(`
+      Promise.race([
+        document.fonts ? document.fonts.ready : Promise.resolve(),
+        new Promise(r => setTimeout(r, 3000))
+      ])
+    `);
+
+    // Stop all background network streams / media buffering before print
+    await webview.executeJavaScript(`
+      try { window.stop(); } catch (e) {}
+    `);
     await new Promise((r) => setTimeout(r, 150));
 
     // Print to PDF with Chromium's print engine
@@ -194,7 +229,15 @@ export async function printHtmlToPdf(
     });
 
     return new Uint8Array(buffer);
+  })();
+
+  try {
+    return await Promise.race([printTask, timeoutPromise]);
   } finally {
+    if (overallTimer) {
+      clearTimeout(overallTimer);
+      overallTimer = null;
+    }
     webview.remove();
   }
 }

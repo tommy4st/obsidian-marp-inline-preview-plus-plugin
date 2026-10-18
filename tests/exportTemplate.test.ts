@@ -29,4 +29,31 @@ describe('buildExportHtml', () => {
       '&lt;div class=&quot;a&quot; id=&#39;b&#39;&gt;&amp;&lt;/div&gt;',
     );
   });
+
+  it('replaces YouTube iframes with static printable cards', () => {
+    const iframeHtml = '<section><iframe width="560" height="315" src="https://www.youtube-nocookie.com/embed/OGC5UDWea54" title="Video" allowfullscreen></iframe></section>';
+    const html = buildExportHtml(iframeHtml, dummyCss);
+    expect(html).not.toContain('<iframe');
+    expect(html).toContain('marp-export-embed');
+    expect(html).toContain('https://www.youtube.com/watch?v=OGC5UDWea54');
+    expect(html).toContain('Video');
+    expect(html).toContain('https://img.youtube.com/vi/OGC5UDWea54/hqdefault.jpg');
+  });
+
+  it('handles YouTube URLs with ?si= tracking parameters correctly', () => {
+    const iframeHtml = '<section><iframe width="560" height="315" src="https://www.youtube-nocookie.com/embed/OGC5UDWea54?si=jySWwL7Jmspx1-Sp" title="Video" allowfullscreen></iframe></section>';
+    const html = buildExportHtml(iframeHtml, dummyCss);
+    expect(html).not.toContain('<iframe');
+    expect(html).toContain('https://www.youtube.com/watch?v=OGC5UDWea54');
+    expect(html).toContain('https://img.youtube.com/vi/OGC5UDWea54/hqdefault.jpg');
+    expect(html).toContain('<img class="marp-export-thumb"');
+  });
+
+  it('replaces other iframes with generic media cards', () => {
+    const iframeHtml = '<section><iframe src="https://example.com/embed/123"></iframe></section>';
+    const html = buildExportHtml(iframeHtml, dummyCss);
+    expect(html).not.toContain('<iframe');
+    expect(html).toContain('class="marp-export-embed"');
+    expect(html).toContain('https://example.com/embed/123');
+  });
 });

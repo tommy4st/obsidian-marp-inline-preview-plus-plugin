@@ -78,7 +78,7 @@ export async function exportDeckToPdf(
     if (options.openAfterExport) {
       const createdFile = app.vault.getAbstractFileByPath(targetPath);
       if (createdFile instanceof TFile) {
-        await app.workspace.getLeaf(false).openFile(createdFile);
+        await app.workspace.getLeaf('tab').openFile(createdFile);
       }
     }
   } catch (err) {

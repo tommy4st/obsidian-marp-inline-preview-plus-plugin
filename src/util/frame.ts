@@ -16,8 +16,9 @@
 // re-enter the viewport, so srcdoc-based mounts flash on every scroll over a
 // long deck. Instead we let the iframe load its default about:blank document
 // (synchronous, no network, no load event) and mutate that document's <head>
-// and <body> directly. With sandbox="allow-same-origin" the about:blank
-// document is same-origin with the parent so DOM access is allowed.
+// and <body> directly. With sandbox="allow-scripts allow-same-origin ..." the about:blank
+// document is same-origin with the parent so DOM access is allowed, and nested
+// embeds (e.g. YouTube iframes) inherit the script permission needed to play.
 //
 // Why the iframe is sized to the slide's natural 1280×720 and visually scaled
 // via CSS `transform`: themes commonly use viewport units (e.g. `max-height:
@@ -89,9 +90,14 @@ export function paintFrame(iframe: HTMLIFrameElement, slideHtml: string, css: st
   return true;
 }
 
+export const SLIDE_IFRAME_SANDBOX =
+  'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms allow-presentation';
+
 export function createBaseIframe(): HTMLIFrameElement {
   const iframe = document.createElement('iframe');
-  iframe.setAttribute('sandbox', 'allow-same-origin');
+  iframe.setAttribute('sandbox', SLIDE_IFRAME_SANDBOX);
+  iframe.setAttribute('allow', 'autoplay; fullscreen; picture-in-picture; encrypted-media');
+  iframe.setAttribute('allowfullscreen', '');
   iframe.setAttribute('scrolling', 'no');
   iframe.setAttribute('tabindex', '-1');
   return iframe;

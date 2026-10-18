@@ -15,7 +15,7 @@
 // L4 in a real Electron renderer. This file's job is DOM-structure only.
 
 import { describe, it, expect, beforeEach } from 'vitest';
-import { mountDeck, mountSlide, paintFrame, SLIDE_W, SLIDE_H } from '../src/util/frame';
+import { mountDeck, mountSlide, paintFrame, SLIDE_W, SLIDE_H, SLIDE_IFRAME_SANDBOX } from '../src/util/frame';
 
 const flushMicrotasks = () => Promise.resolve();
 
@@ -53,11 +53,15 @@ describe('mountDeck', () => {
     expect(style.transformOrigin).toBe('top left');
   });
 
-  it('applies sandbox="allow-same-origin" so contentDocument is reachable', () => {
+  it('applies sandbox with allow-scripts and allow-same-origin so embeds work and contentDocument is reachable', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const { iframes } = mountDeck(host, ['<svg>a</svg>'], '/* css */');
-    expect(iframes[0].getAttribute('sandbox')).toBe('allow-same-origin');
+    expect(iframes[0].getAttribute('sandbox')).toBe(SLIDE_IFRAME_SANDBOX);
+    expect(iframes[0].getAttribute('sandbox')).toContain('allow-same-origin');
+    expect(iframes[0].getAttribute('sandbox')).toContain('allow-scripts');
+    expect(iframes[0].getAttribute('allow')).toBe('autoplay; fullscreen; picture-in-picture; encrypted-media');
+    expect(iframes[0].hasAttribute('allowfullscreen')).toBe(true);
     expect(iframes[0].getAttribute('scrolling')).toBe('no');
     expect(iframes[0].getAttribute('tabindex')).toBe('-1');
   });
@@ -137,5 +141,15 @@ describe('paintFrame', () => {
     const container = body.querySelector(':scope > .marp-inline-preview');
     expect(container).not.toBeNull();
     expect(container!.querySelector('svg[data-marpit-svg]')).not.toBeNull();
+  });
+
+  it('mounts slide with embedded iframe and preserves embed element', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const embedHtml = '<div class="video"><iframe src="about:blank" allowfullscreen></iframe></div>';
+    const { iframe } = mountSlide(host, embedHtml, '/* css */');
+    const nestedIframe = iframe.contentDocument?.querySelector('iframe');
+    expect(nestedIframe).not.toBeNull();
+    expect(nestedIframe?.getAttribute('src')).toBe('about:blank');
   });
 });
