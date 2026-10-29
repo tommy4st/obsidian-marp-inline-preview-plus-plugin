@@ -98,9 +98,13 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
       private destroyed = false;
       private latestRunId = 0;
       private schedule: () => void;
-      private stage: SlideStage;
+      private stage?: SlideStage;
 
       constructor(public view: EditorView) {
+        if (isNestedEditorView(view)) {
+          this.schedule = () => {};
+          return;
+        }
         this.stage = new SlideStage(view);
         this.schedule = debounce(() => {
           if (this.destroyed) return;
@@ -118,7 +122,7 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
         // if nothing about the slide content changed (scroll, pane resize,
         // viewport cull/uncull, etc.).
         if (u.docChanged || u.viewportChanged || u.geometryChanged) {
-          this.stage.scheduleReposition();
+          this.stage?.scheduleReposition();
         }
         if (u.docChanged) {
           this.schedule();
@@ -138,11 +142,11 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
 
       destroy(): void {
         this.destroyed = true;
-        this.stage.destroy();
+        this.stage?.destroy();
       }
 
       private clear(): void {
-        this.stage.syncSlides([]);
+        this.stage?.syncSlides([]);
         this.push(Decoration.none);
       }
 
@@ -182,7 +186,7 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
           // Update iframe contents first so the iframes have the new HTML by
           // the time CM6 finishes mounting placeholders and we read their
           // positions in the measure phase.
-          this.stage.syncSlides(slides);
+          this.stage?.syncSlides(slides);
 
           this.push(
             createSlideDecorations(
@@ -192,10 +196,10 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
               deps.previewPosition?.() ?? 'before-divider',
             ),
           );
-          this.stage.scheduleReposition();
+          this.stage?.scheduleReposition();
         } catch (e) {
           console.error('[marp-inline-preview] edit-mode render failed', e);
-          this.stage.syncSlides([]);
+          this.stage?.syncSlides([]);
           this.push(Decoration.none);
         }
       }
@@ -210,7 +214,13 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
   return [slidesField, worker];
 }
 
-function resolveFile(app: App, view: EditorView): TFile | null {
+function isNestedEditorView(view: EditorView): boolean {
+  return Boolean(view.dom?.closest?.('td, th, .cm-table-widget, .canvas-node'));
+}
+
+export function resolveFile(app: App, view: EditorView): TFile | null {
+  if (isNestedEditorView(view)) return null;
+
   let found: TFile | null = null;
   app.workspace.iterateAllLeaves((leaf) => {
     if (found) return;
@@ -222,5 +232,5 @@ function resolveFile(app: App, view: EditorView): TFile | null {
       if (cm === view && v.file) found = v.file;
     }
   });
-  return found ?? app.workspace.getActiveFile();
+  return found;
 }
