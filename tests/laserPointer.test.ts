@@ -284,6 +284,24 @@ describe('LaserPointerOverlay', () => {
     expect(rafCallbacks.size).toBe(0); // loop parked — CPU idle
   });
 
+  it('honours a custom trailMs', () => {
+    const { laser, canvas } = create({ trailMs: 2000 });
+    laser.enable();
+    firePointer(canvas, 'pointerdown', { x: 100, y: 100 });
+    clock.value = 100;
+    firePointer(canvas, 'pointermove', { x: 140, y: 100 });
+    firePointer(canvas, 'pointerup', { x: 140, y: 100 });
+
+    clock.value = 900; // past the 700ms default, inside 2000ms
+    flushFrames();
+    expect(rec.count('quadraticCurveTo')).toBe(1);
+    expect(rafCallbacks.size).toBe(1);
+
+    clock.value = 2200;
+    flushFrames();
+    expect(rafCallbacks.size).toBe(0);
+  });
+
   it('renders the glowing dot while inside bounds and erases it on leave', () => {
     const { laser, canvas } = create();
     laser.enable();
@@ -327,5 +345,33 @@ describe('LaserPointerOverlay', () => {
     firePointer(canvas, 'pointermove', { x: 5, y: 5 });
     expect(rafCallbacks.size).toBe(0);
     laser.destroy(); // idempotent
+  });
+
+  it('does not connect separate strokes with a jump-line while the first stroke is still fading', () => {
+    const { laser, canvas } = create({ trailMs: 700 });
+    laser.enable();
+
+    // Stroke 1 on the left
+    firePointer(canvas, 'pointerdown', { x: 10, y: 10 });
+    clock.value += 16;
+    firePointer(canvas, 'pointermove', { x: 20, y: 10 });
+    firePointer(canvas, 'pointerup', { x: 20, y: 10 });
+
+    // Stroke 2 on the far right while stroke 1 is still active
+    clock.value += 32;
+    firePointer(canvas, 'pointerdown', { x: 700, y: 500 });
+    clock.value += 16;
+    firePointer(canvas, 'pointermove', { x: 720, y: 500 });
+
+    rec.ops.length = 0;
+    flushFrames();
+    const moves = rec.ops.filter((o) => o.op === 'moveTo');
+    const curves = rec.ops.filter((o) => o.op === 'quadraticCurveTo');
+    // Exactly 2 segments (one per stroke), with no segment jumping from x~20 to x~700.
+    expect(curves).toHaveLength(2);
+    expect(moves[0].args[0]).toBeLessThan(100);
+    expect(curves[0].args[2]).toBeLessThan(100);
+    expect(moves[1].args[0]).toBeGreaterThan(600);
+    expect(curves[1].args[2]).toBeGreaterThan(600);
   });
 });

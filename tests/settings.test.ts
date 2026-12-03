@@ -1,19 +1,15 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { DEFAULT_SETTINGS, MarpSettingTab } from '../src/settings';
+import { DEFAULT_SETTINGS, MarpSettingTab, editPreviewWidth } from '../src/settings';
 import MarpInlinePreviewPlugin from '../src/main';
 
 describe('Settings — editPreviewMaxWidth', () => {
   let plugin: any;
 
   beforeEach(() => {
-    document.body.style.removeProperty('--marp-edit-preview-max-width');
     plugin = {
       settings: { ...DEFAULT_SETTINGS },
-      saveSettings: vi.fn().mockImplementation(async function (this: any) {
-        this.applyEditPreviewWidth();
-      }),
-      applyEditPreviewWidth: MarpInlinePreviewPlugin.prototype.applyEditPreviewWidth,
+      saveSettings: vi.fn().mockResolvedValue(undefined),
       refreshActiveEditors: vi.fn(),
       loadData: vi.fn().mockResolvedValue(null),
       saveData: vi.fn().mockResolvedValue(undefined),
@@ -21,40 +17,21 @@ describe('Settings — editPreviewMaxWidth', () => {
     };
   });
 
-  it('defaults editPreviewMaxWidth to "editor" and customEditPreviewWidth to "800px"', () => {
+  it('defaults editPreviewMaxWidth to "editor", customEditPreviewWidth to "800px", and allowHtml to false', () => {
     expect(DEFAULT_SETTINGS.editPreviewMaxWidth).toBe('editor');
     expect(DEFAULT_SETTINGS.customEditPreviewWidth).toBe('800px');
+    expect(DEFAULT_SETTINGS.allowHtml).toBe(false);
   });
 
-  it('applyEditPreviewWidth removes CSS property for "editor" so CSS fallback applies', () => {
-    document.body.style.setProperty('--marp-edit-preview-max-width', '500px');
-    plugin.settings.editPreviewMaxWidth = 'editor';
-    plugin.applyEditPreviewWidth();
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('');
-  });
-
-  it('applyEditPreviewWidth sets CSS property correctly for presets and custom', () => {
-    plugin.settings.editPreviewMaxWidth = 'full';
-    plugin.applyEditPreviewWidth();
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('100%');
-
-    plugin.settings.editPreviewMaxWidth = '800px';
-    plugin.applyEditPreviewWidth();
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('800px');
-
-    plugin.settings.editPreviewMaxWidth = '1000px';
-    plugin.applyEditPreviewWidth();
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('1000px');
-
-    plugin.settings.editPreviewMaxWidth = 'custom';
-    plugin.settings.customEditPreviewWidth = '65rem';
-    plugin.applyEditPreviewWidth();
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('65rem');
-
-    // Empty custom width should remove the property (falling back to editor width)
-    plugin.settings.customEditPreviewWidth = '   ';
-    plugin.applyEditPreviewWidth();
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('');
+  it('editPreviewWidth maps presets and custom values ("" = CSS fallback)', () => {
+    const w = (editPreviewMaxWidth: string, customEditPreviewWidth = '800px') =>
+      editPreviewWidth({ ...DEFAULT_SETTINGS, editPreviewMaxWidth, customEditPreviewWidth } as any);
+    expect(w('editor')).toBe('');
+    expect(w('full')).toBe('100%');
+    expect(w('800px')).toBe('800px');
+    expect(w('1000px')).toBe('1000px');
+    expect(w('custom', ' 65rem ')).toBe('65rem');
+    expect(w('custom', '   ')).toBe('');
   });
 
   it('migrates legacy limitEditPreviewWidth boolean setting', async () => {
@@ -108,7 +85,6 @@ describe('Settings — editPreviewMaxWidth', () => {
 
     expect(plugin.settings.customEditPreviewWidth).toBe('950px');
     expect(plugin.saveSettings).toHaveBeenCalled();
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('950px');
 
     // Switch back to 800px preset
     select.value = '800px';
@@ -117,7 +93,6 @@ describe('Settings — editPreviewMaxWidth', () => {
 
     expect(plugin.settings.editPreviewMaxWidth).toBe('800px');
     expect(customSettingEl.style.display).toBe('none');
-    expect(document.body.style.getPropertyValue('--marp-edit-preview-max-width')).toBe('800px');
   });
 });
 

@@ -195,4 +195,69 @@ describe('ThemeResolver.collect — directory themeSet entries', () => {
     expect(engine.registerTheme).toHaveBeenCalledTimes(1);
     expect(engine.registerTheme).toHaveBeenCalledWith(CSS_A);
   });
+
+  it('waits for in-flight themeSet registration on concurrent collect() calls and resolves ../ paths', async () => {
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((r) => {
+      releaseRead = r;
+    });
+    const fs: FakeFS = {
+      files: {
+        'slides/.marprc.yml': 'themeSet:\n  - ../shared/a.css\n',
+        'shared/a.css': CSS_A,
+      },
+      folders: {},
+    };
+    const app = makeApp(fs);
+    const origRead = app.vault.adapter.read;
+    app.vault.adapter.read = vi.fn(async (p: string) => {
+      if (p === 'shared/a.css') await readGate;
+      return origRead(p);
+    });
+    const resolver = new ThemeResolver(app, engine);
+    const file = makeTFile('slides/deck.md');
+
+    const p1 = resolver.collect(file, null);
+    const p2 = resolver.collect(file, null);
+    let p2Done = false;
+    void p2.then(() => {
+      p2Done = true;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(p2Done).toBe(false);
+
+    releaseRead();
+    await Promise.all([p1, p2]);
+    expect(engine.registerTheme).toHaveBeenCalledTimes(1);
+    expect(engine.registerTheme).toHaveBeenCalledWith(CSS_A);
+  });
+});
+
+describe('ThemeResolver.collect — .marprc lookup', () => {
+  it('prefers the nearest .marprc (note folder) over the vault root', async () => {
+    const app = makeApp({
+      files: { '.marprc.yml': 'theme: root\n', 'a/.marprc.yml': 'theme: near\n' },
+      folders: {},
+    });
+    const r = new ThemeResolver(app, makeEngine());
+    expect(await r.collect(makeTFile('a/b/deck.md'), null)).toBe('near');
+    expect(await r.collect(makeTFile('deck.md'), null)).toBe('root');
+  });
+
+  it('caches the lookup and re-reads only when the config mtime changes', async () => {
+    const fs: FakeFS = { files: { '.marprc.yml': 'theme: one\n' }, folders: {} };
+    const app = makeApp(fs);
+    let mtime = 1;
+    app.vault.adapter.stat.mockImplementation(async (p: string) =>
+      p in fs.files ? { type: 'file', size: 0, ctime: 0, mtime } : null,
+    );
+    const r = new ThemeResolver(app, makeEngine());
+    const file = makeTFile('deck.md');
+    expect(await r.collect(file, null)).toBe('one');
+    fs.files['.marprc.yml'] = 'theme: two\n';
+    expect(await r.collect(file, null)).toBe('one'); // same mtime: cached
+    mtime = 2;
+    expect(await r.collect(file, null)).toBe('two');
+    expect(app.vault.adapter.read).toHaveBeenCalledTimes(2);
+  });
 });

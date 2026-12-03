@@ -1,10 +1,10 @@
-import {
-  PRESENTATION_CHANNEL_NAME,
-  PresentationMessage,
-  PresentationState,
-  PresentationTimerState,
-} from './types';
+import type { PresentationTimerState } from './types';
 
+/**
+ * Shared state for one deck. The audience and presenter views both get the
+ * same instance via getOrCreate (popouts share the main window's JS context),
+ * so plain events are enough to keep them in sync.
+ */
 export class PresentationSession {
   private static instances = new Map<string, PresentationSession>();
 
@@ -13,21 +13,20 @@ export class PresentationSession {
   public totalSlides = 0;
   public isBlackout = false;
   public isWhiteout = false;
+  /** While running, `startedAt` is the wall-clock time at which elapsed was 0. */
   public timer: PresentationTimerState = {
     isRunning: false,
     elapsedSeconds: 0,
     startedAt: null,
   };
 
-  private timerInterval: any = null;
-  private channel: BroadcastChannel | null = null;
+  private timerInterval: ReturnType<typeof setInterval> | null = null;
   private refCount = 0;
   private listeners = new Map<string, Set<Function>>();
 
   private constructor(filePath: string, totalSlides = 0) {
     this.filePath = filePath;
     this.totalSlides = Math.max(0, totalSlides);
-    this.initChannel();
   }
 
   public static getOrCreate(filePath: string, totalSlides = 0): PresentationSession {
@@ -55,22 +54,10 @@ export class PresentationSession {
 
   public setTotalSlides(total: number): void {
     this.totalSlides = Math.max(0, total);
-    if (this.currentSlide >= this.totalSlides && this.totalSlides > 0) {
-      this.currentSlide = this.totalSlides - 1;
+    if (this.currentSlide >= this.totalSlides) {
+      this.currentSlide = Math.max(0, this.totalSlides - 1);
     }
     this.emit('slide-change', this.currentSlide, this.totalSlides);
-    this.emit('state-change', this.getState());
-  }
-
-  public getState(): PresentationState {
-    return {
-      filePath: this.filePath,
-      currentSlide: this.currentSlide,
-      totalSlides: this.totalSlides,
-      isBlackout: this.isBlackout,
-      isWhiteout: this.isWhiteout,
-      timer: { ...this.timer },
-    };
   }
 
   // --- Navigation Controls ---
@@ -91,94 +78,78 @@ export class PresentationSession {
     return this.goTo(Math.max(0, this.totalSlides - 1));
   }
 
-  public goTo(index: number, broadcast = true): boolean {
+  public goTo(index: number): boolean {
     const clamped = Math.max(0, Math.min(index, Math.max(0, this.totalSlides - 1)));
-    if (clamped !== this.currentSlide || this.isBlackout || this.isWhiteout) {
-      this.currentSlide = clamped;
-      if (this.isBlackout || this.isWhiteout) {
-        this.setBlank('none', false);
-      }
-      this.emit('slide-change', this.currentSlide, this.totalSlides);
-      this.emit('state-change', this.getState());
-
-      if (broadcast) {
-        this.postMessage({
-          type: 'NAVIGATE',
-          filePath: this.filePath,
-          slideIndex: this.currentSlide,
-        });
-      }
-      return true;
-    }
-    return false;
+    if (clamped === this.currentSlide && !this.isBlackout && !this.isWhiteout) return false;
+    this.currentSlide = clamped;
+    this.setBlank('none');
+    this.emit('slide-change', this.currentSlide, this.totalSlides);
+    return true;
   }
 
   // --- Blank Screen Controls ---
 
-  public setBlank(blank: 'none' | 'black' | 'white', broadcast = true): void {
+  public getBlank(): 'none' | 'black' | 'white' {
+    return this.isBlackout ? 'black' : this.isWhiteout ? 'white' : 'none';
+  }
+
+  public setBlank(blank: 'none' | 'black' | 'white'): void {
     const wasBlack = this.isBlackout;
     const wasWhite = this.isWhiteout;
     this.isBlackout = blank === 'black';
     this.isWhiteout = blank === 'white';
     if (this.isBlackout !== wasBlack || this.isWhiteout !== wasWhite) {
       this.emit('blank-change', blank);
-      this.emit('state-change', this.getState());
-      if (broadcast) {
-        this.postMessage({ type: 'SET_BLANK', blank });
-      }
     }
   }
 
-  public toggleBlackout(broadcast = true): void {
-    this.setBlank(this.isBlackout ? 'none' : 'black', broadcast);
+  public toggleBlackout(): void {
+    this.setBlank(this.isBlackout ? 'none' : 'black');
   }
 
-  public toggleWhiteout(broadcast = true): void {
-    this.setBlank(this.isWhiteout ? 'none' : 'white', broadcast);
+  public toggleWhiteout(): void {
+    this.setBlank(this.isWhiteout ? 'none' : 'white');
   }
 
-  public clearBlank(broadcast = true): void {
-    this.setBlank('none', broadcast);
+  public clearBlank(): void {
+    this.setBlank('none');
   }
 
   // --- Timer Controls ---
+  // Elapsed time is derived from Date.now(), not from counting ticks: the
+  // interval is throttled while the presenter's window is occluded.
 
   private notifyTimer(): void {
     this.emit('timer-tick', { ...this.timer });
-    this.emit('state-change', this.getState());
   }
 
-  public startTimer(broadcast = true): void {
+  private tick = (): void => {
+    if (this.timer.startedAt === null) return;
+    this.timer.elapsedSeconds = Math.floor((Date.now() - this.timer.startedAt) / 1000);
+    this.notifyTimer();
+  };
+
+  public startTimer(): void {
     if (this.timer.isRunning) return;
     this.timer.isRunning = true;
-    this.timer.startedAt = Date.now();
-    this.startTimerInterval();
+    this.timer.startedAt = Date.now() - this.timer.elapsedSeconds * 1000;
+    this.timerInterval = setInterval(this.tick, 1000);
     this.notifyTimer();
-    if (broadcast) this.postMessage({ type: 'TIMER_CONTROL', action: 'start' });
   }
 
-  public pauseTimer(broadcast = true): void {
+  public pauseTimer(): void {
     if (!this.timer.isRunning) return;
+    this.tick();
     this.timer.isRunning = false;
     this.timer.startedAt = null;
     this.stopTimerInterval();
     this.notifyTimer();
-    if (broadcast) this.postMessage({ type: 'TIMER_CONTROL', action: 'pause' });
   }
 
-  public resetTimer(broadcast = true): void {
+  public resetTimer(): void {
     this.timer.elapsedSeconds = 0;
     if (this.timer.isRunning) this.timer.startedAt = Date.now();
     this.notifyTimer();
-    if (broadcast) this.postMessage({ type: 'TIMER_CONTROL', action: 'reset' });
-  }
-
-  private startTimerInterval(): void {
-    this.stopTimerInterval();
-    this.timerInterval = setInterval(() => {
-      this.timer.elapsedSeconds++;
-      this.emit('timer-tick', { ...this.timer });
-    }, 1000);
   }
 
   private stopTimerInterval(): void {
@@ -188,12 +159,11 @@ export class PresentationSession {
     }
   }
 
-  // --- Event Subscription & Broadcast ---
+  // --- Event Subscription ---
 
   public on(event: 'slide-change', cb: (index: number, total: number) => void): () => void;
   public on(event: 'timer-tick', cb: (timer: PresentationTimerState) => void): () => void;
   public on(event: 'blank-change', cb: (blank: 'none' | 'black' | 'white') => void): () => void;
-  public on(event: 'state-change', cb: (state: PresentationState) => void): () => void;
   public on(event: 'destroy', cb: () => void): () => void;
   public on(event: string, cb: any): () => void {
     let set = this.listeners.get(event);
@@ -214,71 +184,8 @@ export class PresentationSession {
     }
   }
 
-  private initChannel(): void {
-    if (typeof BroadcastChannel === 'undefined') return;
-    try {
-      this.channel = new BroadcastChannel(PRESENTATION_CHANNEL_NAME);
-      this.channel.onmessage = (evt: MessageEvent<PresentationMessage>) => {
-        this.handleMessage(evt.data);
-      };
-      this.postMessage({ type: 'SYNC_REQUEST' });
-    } catch {
-      this.channel = null;
-    }
-  }
-
-  private postMessage(msg: PresentationMessage): void {
-    if (this.channel) {
-      try {
-        this.channel.postMessage(msg);
-      } catch {}
-    }
-  }
-
-  private handleMessage(msg: PresentationMessage): void {
-    if (!msg) return;
-    switch (msg.type) {
-      case 'NAVIGATE':
-        if (msg.filePath === this.filePath && msg.slideIndex !== this.currentSlide) {
-          this.goTo(msg.slideIndex, false);
-        }
-        break;
-      case 'SET_BLANK':
-        this.setBlank(msg.blank, false);
-        break;
-      case 'TIMER_CONTROL':
-        if (msg.action === 'start') this.startTimer(false);
-        else if (msg.action === 'pause') this.pauseTimer(false);
-        else if (msg.action === 'reset') this.resetTimer(false);
-        break;
-      case 'SYNC_REQUEST':
-        this.postMessage({ type: 'SYNC_RESPONSE', state: this.getState() });
-        break;
-      case 'SYNC_RESPONSE':
-        if (msg.state.filePath === this.filePath) {
-          this.currentSlide = msg.state.currentSlide;
-          this.setBlank(msg.state.isBlackout ? 'black' : msg.state.isWhiteout ? 'white' : 'none', false);
-          this.timer = { ...msg.state.timer };
-          if (this.timer.isRunning && !this.timerInterval) {
-            this.startTimerInterval();
-          } else if (!this.timer.isRunning && this.timerInterval) {
-            this.stopTimerInterval();
-          }
-          this.emit('slide-change', this.currentSlide, this.totalSlides);
-          this.emit('timer-tick', { ...this.timer });
-        }
-        break;
-    }
-  }
-
   public destroy(): void {
     this.stopTimerInterval();
-    if (this.channel) {
-      try {
-        this.channel.close();
-      } catch {}
-      this.channel = null;
-    }
     this.emit('destroy');
     this.listeners.clear();
     PresentationSession.instances.delete(this.filePath);

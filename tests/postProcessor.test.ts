@@ -29,7 +29,7 @@ vi.mock('../src/marp/engine', () => ({
   },
 }));
 
-const { buildReadingPostProcessor } = await import('../src/reading/postProcessor');
+const { buildReadingPostProcessor, cleanupAllReadingViews } = await import('../src/reading/postProcessor');
 
 // happy-dom returns null for offsetParent on detached/non-laid-out elements.
 // The production code uses this as a "host is actually visible" gate that
@@ -83,6 +83,7 @@ beforeEach(() => {
   renderArrayMock.mockReturnValue({
     html: ['<svg>a</svg>', '<svg>b</svg>'],
     css: '/* css */',
+    lines: [[0, 3], [4, 5]],
   });
 });
 
@@ -205,6 +206,53 @@ describe('buildReadingPostProcessor', () => {
     expect(host.querySelector('.marp-deck-overlay')!.querySelectorAll('iframe')).toHaveLength(2);
   });
 
+  it('renders once when Obsidian calls the processor for many sections at once', async () => {
+    const { host, child } = buildHost();
+    const processor = buildReadingPostProcessor({
+      app: makeAppWithTFile({ source: '# a', frontmatter: { marp: true } }),
+      engine: makeEngine(),
+      themes: makeThemes(),
+      enabled: () => true,
+    });
+    const ctx = makeContext({ sourcePath: 'deck.md', frontmatter: { marp: true } });
+    await Promise.all([processor(child, ctx), processor(child, ctx), processor(child, ctx)]);
+    expect(renderArrayMock).toHaveBeenCalledTimes(1);
+    expect(host.querySelectorAll('.marp-deck-overlay')).toHaveLength(1);
+  });
+
+  it('re-renders unchanged markdown after the theme cache is invalidated', async () => {
+    const { child } = buildHost();
+    const themes = { ...makeThemes(), generation: 0 };
+    const processor = buildReadingPostProcessor({
+      app: makeAppWithTFile({ source: '# a', frontmatter: { marp: true } }),
+      engine: makeEngine(),
+      themes,
+      enabled: () => true,
+    });
+    const ctx = makeContext({ sourcePath: 'deck.md', frontmatter: { marp: true } });
+    await processor(child, ctx);
+    themes.generation++; // e.g. a theme .css file was edited
+    await processor(child, ctx);
+    expect(renderArrayMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('removes the overlay once reading preview is disabled', async () => {
+    const { host, child, sibling } = buildHost();
+    let enabled = true;
+    const processor = buildReadingPostProcessor({
+      app: makeAppWithTFile({ source: '# a', frontmatter: { marp: true } }),
+      engine: makeEngine(),
+      themes: makeThemes(),
+      enabled: () => enabled,
+    });
+    const ctx = makeContext({ sourcePath: 'deck.md', frontmatter: { marp: true } });
+    await processor(child, ctx);
+    enabled = false;
+    await processor(child, ctx);
+    expect(host.querySelector('.marp-deck-overlay')).toBeNull();
+    expect(sibling.style.display).toBe('');
+  });
+
   it('renders an inline error pre when the engine throws', async () => {
     const { host, child } = buildHost();
     renderArrayMock.mockImplementationOnce(() => {
@@ -221,5 +269,39 @@ describe('buildReadingPostProcessor', () => {
     const err = host.querySelector('.marp-inline-preview-error');
     expect(err).not.toBeNull();
     expect(err!.textContent).toContain('boom');
+  });
+
+  it('recovers from a render error back to the prior content and cleans up on unload', async () => {
+    const { host, child, sibling } = buildHost();
+    let source = '# ok';
+    const app = makeAppWithTFile({ source, frontmatter: { marp: true } });
+    (app.vault.cachedRead as any).mockImplementation(async () => source);
+    const processor = buildReadingPostProcessor({
+      app,
+      engine: makeEngine(),
+      themes: makeThemes(),
+      enabled: () => true,
+    });
+    const ctx = makeContext({ sourcePath: 'deck.md', frontmatter: { marp: true } });
+
+    await processor(child, ctx);
+    expect(host.querySelectorAll('iframe')).toHaveLength(2);
+
+    // Edit triggers an error, then user reverts back to '# ok': must replace the error <pre>.
+    source = '# bad';
+    renderArrayMock.mockImplementationOnce(() => {
+      throw new Error('transient');
+    });
+    await processor(child, ctx);
+    expect(host.querySelector('.marp-inline-preview-error')).not.toBeNull();
+
+    source = '# ok';
+    await processor(child, ctx);
+    expect(host.querySelector('.marp-inline-preview-error')).toBeNull();
+    expect(host.querySelectorAll('iframe')).toHaveLength(2);
+
+    cleanupAllReadingViews();
+    expect(host.querySelector('.marp-deck-overlay')).toBeNull();
+    expect(sibling.style.display).toBe('');
   });
 });

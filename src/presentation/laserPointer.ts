@@ -18,17 +18,10 @@ interface LaserPoint {
   y: number;
   timestamp: number;
   width: number;
+  strokeStart?: boolean;
 }
 
 export interface LaserPointerOptions {
-  /** How long a stroke segment stays visible before fading to 0 alpha. */
-  trailLifetimeMs?: number;
-  /** Stroke width for a slow (near-stationary) hand. */
-  maxWidthPx?: number;
-  /** Stroke width once speed reaches `speedCeilingPxPerMs`. */
-  minWidthPx?: number;
-  /** Speed (px/ms) at which the stroke reaches its minimum width. */
-  speedCeilingPxPerMs?: number;
   /** Notified whenever the overlay transitions between enabled/disabled. */
   onStateChange?: (enabled: boolean) => void;
   /**
@@ -37,8 +30,17 @@ export interface LaserPointerOptions {
    * use this to wake auto-hiding controls (e.g. the presentation HUD).
    */
   onInteract?: () => void;
+  /** How long a stroke segment stays visible before fading out (default 700 ms). */
+  trailMs?: number;
 }
 
+/** How long a stroke segment stays visible before fading to 0 alpha. */
+const TRAIL_LIFETIME_MS = 700;
+/** Stroke width for a slow (near-stationary) hand. */
+const MAX_WIDTH_PX = 8;
+/** Stroke width once speed reaches SPEED_CEILING_PX_PER_MS. */
+const MIN_WIDTH_PX = 2;
+const SPEED_CEILING_PX_PER_MS = 2;
 const LASER_COLOR = 'rgb(255, 45, 45)';
 const LASER_CORE_COLOR = 'rgb(255, 96, 96)';
 const LASER_HOTSPOT_COLOR = 'rgba(255, 236, 236, 0.95)';
@@ -54,8 +56,8 @@ export class LaserPointerOverlay {
   private readonly container: HTMLElement;
   readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
-  private readonly opts: Required<Omit<LaserPointerOptions, 'onStateChange' | 'onInteract'>> &
-    LaserPointerOptions;
+  private readonly opts: LaserPointerOptions;
+  private readonly trailMs: number;
   private readonly unsubs: Array<() => void> = [];
 
   private points: LaserPoint[] = [];
@@ -65,7 +67,7 @@ export class LaserPointerOverlay {
   private pointerInside = false;
   private lastX = 0;
   private lastY = 0;
-  private lastWidth: number;
+  private lastWidth = MAX_WIDTH_PX;
   private cssWidth = 0;
   private cssHeight = 0;
   /** Cached canvas rect so pointer mapping doesn't force layout per move. */
@@ -74,15 +76,8 @@ export class LaserPointerOverlay {
 
   constructor(container: HTMLElement, options: LaserPointerOptions = {}) {
     this.container = container;
-    this.opts = {
-      trailLifetimeMs: options.trailLifetimeMs ?? 700,
-      maxWidthPx: options.maxWidthPx ?? 8,
-      minWidthPx: options.minWidthPx ?? 2,
-      speedCeilingPxPerMs: options.speedCeilingPxPerMs ?? 2,
-      onStateChange: options.onStateChange,
-      onInteract: options.onInteract,
-    };
-    this.lastWidth = this.opts.maxWidthPx;
+    this.opts = options;
+    this.trailMs = Math.max(1, options.trailMs ?? TRAIL_LIFETIME_MS);
 
     const doc = container.ownerDocument || document;
     this.canvas = doc.createElement('canvas');
@@ -202,7 +197,7 @@ export class LaserPointerOverlay {
   };
 
   private prunePoints(now: number): void {
-    const cutoff = now - this.opts.trailLifetimeMs;
+    const cutoff = now - this.trailMs;
     let drop = 0;
     while (drop < this.points.length && this.points[drop].timestamp <= cutoff) drop++;
     if (drop > 0) this.points.splice(0, drop);
@@ -224,35 +219,45 @@ export class LaserPointerOverlay {
   private drawTrail(ctx: CanvasRenderingContext2D, now: number): void {
     const pts = this.points;
     if (pts.length === 0) return;
-    if (pts.length === 1) {
-      // A tap without movement: render a small fading mark.
-      const p = pts[0];
+
+    const drawTap = (p: LaserPoint) => {
       const alpha = this.segmentAlpha(p.timestamp, now);
-      if (alpha > 0) {
-        ctx.globalAlpha = alpha;
-        ctx.fillStyle = LASER_COLOR;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.width / 2, 0, Math.PI * 2);
-        ctx.fill();
+      if (alpha <= 0) return;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = LASER_COLOR;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.width / 2, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
+    if (pts.length === 1 || pts[1].strokeStart) {
+      drawTap(pts[0]);
+      if (pts.length === 1) {
         ctx.globalAlpha = 1;
+        return;
       }
-      return;
     }
+
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = LASER_COLOR;
     for (let i = 1; i < pts.length; i++) {
       const prev = pts[i - 1];
       const curr = pts[i];
+      if (curr.strokeStart) {
+        // Never draw a jump-line between separate strokes; render isolated taps as dots.
+        if (i === pts.length - 1 || pts[i + 1].strokeStart) drawTap(curr);
+        continue;
+      }
       const alpha = this.segmentAlpha(curr.timestamp, now);
       if (alpha <= 0) continue;
       // Each segment spans the midpoint of the previous pair to the midpoint
       // of this pair, curved through the shared point — the classic smoothed
-      // polyline. The final segment extends to the tip so strokes end exactly
-      // at the pointer.
-      const startX = i >= 2 ? (pts[i - 2].x + prev.x) / 2 : prev.x;
-      const startY = i >= 2 ? (pts[i - 2].y + prev.y) / 2 : prev.y;
-      const isLast = i === pts.length - 1;
+      // polyline. The final segment of each stroke extends to its tip.
+      const hasPrevSeg = i >= 2 && !prev.strokeStart;
+      const startX = hasPrevSeg ? (pts[i - 2].x + prev.x) / 2 : prev.x;
+      const startY = hasPrevSeg ? (pts[i - 2].y + prev.y) / 2 : prev.y;
+      const isLast = i === pts.length - 1 || Boolean(pts[i + 1]?.strokeStart);
       const endX = isLast ? curr.x : (prev.x + curr.x) / 2;
       const endY = isLast ? curr.y : (prev.y + curr.y) / 2;
       ctx.globalAlpha = alpha;
@@ -267,7 +272,7 @@ export class LaserPointerOverlay {
 
   private segmentAlpha(timestamp: number, now: number): number {
     const life = Math.max(1, now - timestamp);
-    return Math.max(0, Math.min(1, 1 - life / this.opts.trailLifetimeMs));
+    return Math.max(0, Math.min(1, 1 - life / this.trailMs));
   }
 
   /** Glowing red dot: soft radial falloff + bright solid core + hot center. */
@@ -303,8 +308,8 @@ export class LaserPointerOverlay {
     this.updatePointerPosition(e);
     this.pointerInside = true;
     this.isDrawing = e.button === 0 || e.pointerType !== 'mouse';
-    this.lastWidth = this.opts.maxWidthPx;
-    if (this.isDrawing) this.pushPoint(this.lastX, this.lastY, performance.now());
+    this.lastWidth = MAX_WIDTH_PX;
+    if (this.isDrawing) this.pushPoint(this.lastX, this.lastY, performance.now(), true);
     try {
       // Keep receiving moves if the pointer briefly leaves the canvas mid-stroke.
       this.canvas.setPointerCapture?.(e.pointerId);
@@ -358,18 +363,18 @@ export class LaserPointerOverlay {
       // same-frame burst never divides by ~0 and spikes the speed.
       const dt = Math.max(now - last.timestamp, 1);
       const speed = dist / dt;
-      const t = Math.min(speed / this.opts.speedCeilingPxPerMs, 1);
-      const range = this.opts.maxWidthPx - this.opts.minWidthPx;
-      const target = this.opts.maxWidthPx - range * t;
-      this.lastWidth = this.lastWidth * 0.6 + target * 0.4;
+      const t = Math.min(speed / SPEED_CEILING_PX_PER_MS, 1);
+      const range = MAX_WIDTH_PX - MIN_WIDTH_PX;
+      const target = MAX_WIDTH_PX - range * t;
+      this.lastWidth = this.lastWidth * (1 - WIDTH_SMOOTHING_NEW) + target * WIDTH_SMOOTHING_NEW;
     } else {
-      this.lastWidth = this.opts.maxWidthPx;
+      this.lastWidth = MAX_WIDTH_PX;
     }
     this.pushPoint(this.lastX, this.lastY, now);
   }
 
-  private pushPoint(x: number, y: number, timestamp: number): void {
-    this.points.push({ x, y, timestamp, width: this.lastWidth });
+  private pushPoint(x: number, y: number, timestamp: number, strokeStart = false): void {
+    this.points.push(strokeStart ? { x, y, timestamp, width: this.lastWidth, strokeStart: true } : { x, y, timestamp, width: this.lastWidth });
   }
 
   private updatePointerPosition(e: { clientX: number; clientY: number }): void {

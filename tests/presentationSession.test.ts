@@ -121,6 +121,16 @@ describe('PresentationSession', () => {
     session.release();
   });
 
+  it('derives elapsed time from the clock, not from interval ticks', () => {
+    const session = PresentationSession.getOrCreate(testPath, 3);
+    session.startTimer();
+    // Simulate a throttled window: wall clock moves, interval never fires.
+    vi.setSystemTime(Date.now() + 90_000);
+    session.pauseTimer();
+    expect(session.timer.elapsedSeconds).toBe(90);
+    session.release();
+  });
+
   it('updates totalSlides dynamically when slides change', () => {
     const session = PresentationSession.getOrCreate(testPath, 5);
     session.goTo(4);
@@ -130,6 +140,11 @@ describe('PresentationSession', () => {
     session.setTotalSlides(3);
     expect(session.totalSlides).toBe(3);
     expect(session.currentSlide).toBe(2); // auto-clamped to last slide
+
+    // Reduce deck size to 0 slides: currentSlide must reset to 0 (not stay > 0)
+    session.setTotalSlides(0);
+    expect(session.totalSlides).toBe(0);
+    expect(session.currentSlide).toBe(0);
 
     session.release();
   });

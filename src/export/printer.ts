@@ -45,6 +45,7 @@ export async function printHtmlToPdf(
   document.body.appendChild(webview);
 
   let overallTimer: ReturnType<typeof setTimeout> | null = null;
+  let cleanupInit: (() => void) | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
     overallTimer = setTimeout(() => {
       reject(new Error(`PDF export timed out after ${Math.round(timeoutMs / 1000)} seconds`));
@@ -77,7 +78,9 @@ export async function printHtmlToPdf(
         }
         webview.removeEventListener('dom-ready', onDomReady);
         webview.removeEventListener('did-fail-load', onFail);
+        if (cleanupInit === cleanup) cleanupInit = null;
       };
+      cleanupInit = cleanup;
 
       webview.addEventListener('dom-ready', onDomReady);
       webview.addEventListener('did-fail-load', onFail);
@@ -113,86 +116,58 @@ export async function printHtmlToPdf(
         (async () => {
           const maxDim = ${optimization.maxDimension};
           const quality = ${optimization.quality};
+          const skip = (src) =>
+            !src || src.startsWith('data:image/svg') || /\\.svg([?#].*)?$/i.test(src) || src.includes('img.youtube.com');
 
-          function isSvg(src) {
-            return !src || src.startsWith('data:image/svg') || /\\.svg([?#].*)?$/i.test(src);
-          }
-
-          function resizeImg(img) {
-            if (!img.naturalWidth || !img.naturalHeight) return;
-            if (isSvg(img.src) || img.src.includes('img.youtube.com')) return;
-
+          // Downscale + JPEG re-encode. Images with any transparency stay PNG
+          // (and only when downscaled), since JPEG turns transparent pixels black.
+          function encode(img) {
             const w = img.naturalWidth;
             const h = img.naturalHeight;
-            if (w <= maxDim && h <= maxDim && quality >= 1.0) return;
-
+            if (!w || !h) return null;
             const scale = Math.min(1, maxDim / Math.max(w, h));
-            const targetW = Math.max(1, Math.round(w * scale));
-            const targetH = Math.max(1, Math.round(h * scale));
-
             const canvas = document.createElement('canvas');
-            canvas.width = targetW;
-            canvas.height = targetH;
+            canvas.width = Math.max(1, Math.round(w * scale));
+            canvas.height = Math.max(1, Math.round(h * scale));
             const ctx = canvas.getContext('2d');
-            if (!ctx) return;
-            ctx.drawImage(img, 0, 0, targetW, targetH);
-
+            if (!ctx) return null;
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
             try {
-              img.src = canvas.toDataURL('image/jpeg', quality);
+              const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+              for (let i = 3; i < data.length; i += 4) {
+                if (data[i] < 255) return scale < 1 ? canvas.toDataURL('image/png') : null;
+              }
+              return canvas.toDataURL('image/jpeg', quality);
             } catch (e) {
-              // Canvas tainted or not allowed; keep original image
+              return null; // tainted canvas: keep the original image
             }
           }
 
           // 1. Optimize <img> elements
           for (const img of Array.from(document.querySelectorAll('img'))) {
-            resizeImg(img);
+            if (skip(img.src)) continue;
+            if (img.src.startsWith('data:image/jpeg') && Math.max(img.naturalWidth, img.naturalHeight) <= maxDim) continue;
+            const url = encode(img);
+            if (url) img.src = url;
           }
 
           // 2. Optimize background images (Marp ![bg] syntax)
-          const bgElements = Array.from(document.querySelectorAll('[style*="background-image"], [data-background-image]'));
-          for (const el of bgElements) {
-            const styleAttr = el.getAttribute('style') || '';
-            const match = /url\\((['"]?)(.*?)\\1\\)/i.exec(styleAttr);
-            if (!match) continue;
-            const url = match[2];
-            if (isSvg(url) || url.startsWith('data:image/jpeg') || url.includes('img.youtube.com')) continue;
-
-            await Promise.race([
-              new Promise((resolve) => {
-                const temp = new Image();
-                temp.crossOrigin = 'anonymous';
-                const timer = setTimeout(resolve, 3000);
-                temp.onload = () => {
-                  clearTimeout(timer);
-                  try {
-                    const w = temp.naturalWidth;
-                    const h = temp.naturalHeight;
-                    if (w > maxDim || h > maxDim || quality < 1.0) {
-                      const scale = Math.min(1, maxDim / Math.max(w, h));
-                      const targetW = Math.max(1, Math.round(w * scale));
-                      const targetH = Math.max(1, Math.round(h * scale));
-                      const canvas = document.createElement('canvas');
-                      canvas.width = targetW;
-                      canvas.height = targetH;
-                      const ctx = canvas.getContext('2d');
-                      if (ctx) {
-                        ctx.drawImage(temp, 0, 0, targetW, targetH);
-                        const dataUrl = canvas.toDataURL('image/jpeg', quality);
-                        el.style.backgroundImage = 'url("' + dataUrl + '")';
-                      }
-                    }
-                  } catch (e) {}
-                  resolve();
-                };
-                temp.onerror = () => {
-                  clearTimeout(timer);
-                  resolve();
-                };
-                temp.src = url;
+          for (const el of Array.from(document.querySelectorAll('[style*="background-image"], [data-background-image]'))) {
+            const rawAttr = el.getAttribute('style') || el.getAttribute('data-background-image') || '';
+            const match = /url\\((['"]?)(.*?)\\1\\)/i.exec(rawAttr);
+            if (!match || skip(match[2]) || match[2].startsWith('data:image/jpeg')) continue;
+            const temp = new Image();
+            temp.crossOrigin = 'anonymous';
+            const loaded = await Promise.race([
+              new Promise((r) => {
+                temp.onload = () => r(true);
+                temp.onerror = () => r(false);
+                temp.src = match[2];
               }),
-              new Promise(r => setTimeout(r, 3500))
+              new Promise((r) => setTimeout(() => r(false), 3000)),
             ]);
+            const url = loaded ? encode(temp) : null;
+            if (url) el.style.backgroundImage = 'url("' + url + '")';
           }
 
           // Ensure updated images have settled
@@ -231,9 +206,13 @@ export async function printHtmlToPdf(
     return new Uint8Array(buffer);
   })();
 
+  // Prevent unhandled rejections if timeoutPromise wins while printTask is still unwinding.
+  printTask.catch(() => {});
+
   try {
     return await Promise.race([printTask, timeoutPromise]);
   } finally {
+    (cleanupInit as (() => void) | null)?.();
     if (overallTimer) {
       clearTimeout(overallTimer);
       overallTimer = null;

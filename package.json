@@ -1,6 +1,6 @@
 {
   "name": "marp-inline-preview-plus",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Obsidian plugin: inline Marp slide preview in edit and reading modes with presentation mode and export.",
   "main": "main.js",
   "scripts": {

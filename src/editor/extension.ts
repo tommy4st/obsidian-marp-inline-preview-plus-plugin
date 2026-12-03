@@ -1,4 +1,4 @@
-import { App, MarkdownView, TFile } from 'obsidian';
+import { App, debounce, editorInfoField } from 'obsidian';
 import {
   Decoration,
   DecorationSet,
@@ -6,24 +6,30 @@ import {
   ViewPlugin,
   ViewUpdate,
 } from '@codemirror/view';
-import { Extension, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
+import { Extension, RangeSetBuilder, StateEffect, StateField, Text } from '@codemirror/state';
 import type { MarpEngine } from '../marp/engine';
-import { resolveThemeAndMd, type ThemeResolver } from '../marp/themes';
-import { findSlideBreaks, type LineRange } from '../marp/slides';
+import { renderDeck, resolveThemeAndMd, type ThemeResolver } from '../marp/themes';
+import { isMarpFile } from '../marp/frontmatter';
 import { SlidePlaceholder } from './widget';
-import { SlideStage, type SlideContent } from './stage';
-import { debounce } from '../util/debounce';
-import { rewriteImageSrcs, rewriteCssUrls } from '../util/images';
+import { SlideStage } from './stage';
+import { parseSlideSize } from '../util/frame';
 import type { EditPreviewPosition } from '../settings';
+
+const DEBOUNCE_MS = 300;
+const WIDTH_VAR = '--marp-edit-preview-max-width';
 
 export type EditorDeps = {
   app: App;
   engine: MarpEngine;
   themes: ThemeResolver;
   enabled: () => boolean;
-  debounceMs: () => number;
-  previewPosition?: () => EditPreviewPosition;
+  previewPosition: () => EditPreviewPosition;
+  /** CSS max-width for previews, or '' for the stylesheet default. */
+  previewWidth: () => string;
 };
+
+export type LineRange = { from: number; to: number };
+export type SlideBreaks = LineRange[] & { bodyStart?: number };
 
 /**
  * Effect used by the rebuild ViewPlugin to push a fresh DecorationSet into
@@ -55,19 +61,36 @@ const slidesField = StateField.define<DecorationSet>({
 });
 
 /**
+ * Turn Marp's per-slide source lines into divider ranges in `doc`: one per
+ * slide after the first, plus `bodyStart` (end of the frontmatter).
+ */
+export function slideBreaks(doc: Text, lines: [number, number][]): SlideBreaks {
+  const line = (n: number) => doc.line(Math.max(1, Math.min(doc.lines, n + 1)));
+  const breaks: SlideBreaks = lines.slice(1).map(([start]) => {
+    const l = line(start);
+    return { from: l.from, to: l.to };
+  });
+  // Slide 0's map ends after the frontmatter; without one it is just line 0.
+  const fmEnd = lines[0]?.[1] ?? 0;
+  if (fmEnd > 1) breaks.bodyStart = line(fmEnd - 1).to;
+  return breaks;
+}
+
+/**
  * Build slide placeholder decorations according to the configured position.
  */
 export function createSlideDecorations(
   slidesCount: number,
-  breaks: LineRange[] & { bodyStart?: number },
+  breaks: SlideBreaks,
   docLength: number,
   position: EditPreviewPosition = 'before-divider',
+  aspectRatio = '16 / 9',
 ): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>();
   if (slidesCount === 0) return builder.finish();
 
   const add = (idx: number, pos: number, side: number) =>
-    builder.add(pos, pos, Decoration.widget({ widget: new SlidePlaceholder(idx), block: true, side }));
+    builder.add(pos, pos, Decoration.widget({ widget: new SlidePlaceholder(idx, aspectRatio), block: true, side }));
 
   if (position === 'top') {
     const bodyStart = breaks.bodyStart ?? 0;
@@ -97,23 +120,19 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
     class {
       private destroyed = false;
       private latestRunId = 0;
-      private schedule: () => void;
+      private schedule = debounce(() => void this.rebuild(), DEBOUNCE_MS, true);
+      // Unset for nested editors (table cells, canvas nodes): no previews there.
       private stage?: SlideStage;
+      private initTimer: ReturnType<typeof setTimeout> | null = null;
 
       constructor(public view: EditorView) {
-        if (isNestedEditorView(view)) {
-          this.schedule = () => {};
-          return;
-        }
+        if (isNestedEditorView(view)) return;
         this.stage = new SlideStage(view);
-        this.schedule = debounce(() => {
-          if (this.destroyed) return;
-          void this.rebuild();
-        }, Math.max(50, deps.debounceMs()));
         // Initial render: defer one tick so the leaf has time to attach the
         // file to the editor, then rebuild immediately (no debounce delay).
-        setTimeout(() => {
-          if (!this.destroyed) void this.rebuild();
+        this.initTimer = setTimeout(() => {
+          this.initTimer = null;
+          void this.rebuild();
         }, 0);
       }
 
@@ -128,20 +147,20 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
           this.schedule();
           return;
         }
-        // External refresh request from main.ts (theme file change, settings,
-        // metadataCache update, etc.) — bypass the debounce.
-        for (const tr of u.transactions) {
-          for (const e of tr.effects) {
-            if (e.is(refreshSlides)) {
-              void this.rebuild();
-              return;
-            }
-          }
+        // External refresh request from main.ts — bypass the debounce, but
+        // leave the current update first: rebuild() may dispatch synchronously.
+        if (u.transactions.some((tr) => tr.effects.some((e) => e.is(refreshSlides)))) {
+          queueMicrotask(() => void this.rebuild());
         }
       }
 
       destroy(): void {
         this.destroyed = true;
+        if (this.initTimer !== null) {
+          clearTimeout(this.initTimer);
+          this.initTimer = null;
+        }
+        this.schedule.cancel();
         this.stage?.destroy();
       }
 
@@ -151,56 +170,48 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
       }
 
       async rebuild(): Promise<void> {
-        if (!deps.enabled()) {
-          this.clear();
-          return;
-        }
-
+        if (this.destroyed || !this.stage) return;
         const runId = ++this.latestRunId;
-        const file = resolveFile(deps.app, this.view);
-        if (!file) {
+        const file = this.view.state.field(editorInfoField, false)?.file;
+        if (!deps.enabled() || !file || !isMarpFile(deps.app, file)) {
           this.clear();
           return;
         }
 
-        const cache = deps.app.metadataCache.getFileCache(file);
-        const fm = cache?.frontmatter ?? {};
-        if (fm.marp !== true && fm.marp !== 'true') {
-          this.clear();
-          return;
-        }
+        const width = deps.previewWidth();
+        if (width) this.view.dom.style.setProperty(WIDTH_VAR, width);
+        else this.view.dom.style.removeProperty(WIDTH_VAR);
 
         try {
-          const rawSrc = this.view.state.doc.toString();
-          const { md: mdForMarp } = await resolveThemeAndMd(deps.themes, file, rawSrc, fm);
-          if (runId !== this.latestRunId || this.destroyed) return;
+          const doc = this.view.state.doc;
+          const rawSrc = doc.toString();
+          const fm = deps.app.metadataCache.getFileCache(file)?.frontmatter;
+          const md = await resolveThemeAndMd(deps.themes, file, rawSrc, fm);
+          // A newer run (or an edit, which schedules one) supersedes this one.
+          if (runId !== this.latestRunId || this.destroyed || this.view.state.doc !== doc) return;
 
-          const rendered = deps.engine.renderArray(mdForMarp);
-          const fullCss = rewriteCssUrls(rendered.css, file.path, deps.app);
-          const slides: SlideContent[] = rendered.html.map((h) => ({
-            html: rewriteImageSrcs(h, file.path, deps.app),
-            css: fullCss,
-          }));
-          const breaks = findSlideBreaks(rawSrc);
+          const deck = renderDeck(deps.app, deps.engine, file, md, rawSrc);
 
           // Update iframe contents first so the iframes have the new HTML by
           // the time CM6 finishes mounting placeholders and we read their
           // positions in the measure phase.
-          this.stage?.syncSlides(slides);
+          this.stage.syncSlides(deck.slides.map((html) => ({ html, css: deck.css })));
 
+          const firstSize = deck.slides[0] ? parseSlideSize(deck.slides[0]) : null;
+          const aspectRatio = firstSize ? `${firstSize.width} / ${firstSize.height}` : '16 / 9';
           this.push(
             createSlideDecorations(
-              slides.length,
-              breaks,
-              this.view.state.doc.length,
-              deps.previewPosition?.() ?? 'before-divider',
+              deck.slides.length,
+              slideBreaks(doc, deck.lines),
+              doc.length,
+              deps.previewPosition(),
+              aspectRatio,
             ),
           );
-          this.stage?.scheduleReposition();
+          this.stage.scheduleReposition();
         } catch (e) {
           console.error('[marp-inline-preview] edit-mode render failed', e);
-          this.stage?.syncSlides([]);
-          this.push(Decoration.none);
+          this.clear();
         }
       }
 
@@ -214,23 +225,6 @@ export function buildEditorExtension(deps: EditorDeps): Extension {
   return [slidesField, worker];
 }
 
-function isNestedEditorView(view: EditorView): boolean {
+export function isNestedEditorView(view: EditorView): boolean {
   return Boolean(view.dom?.closest?.('td, th, .cm-table-widget, .canvas-node'));
-}
-
-export function resolveFile(app: App, view: EditorView): TFile | null {
-  if (isNestedEditorView(view)) return null;
-
-  let found: TFile | null = null;
-  app.workspace.iterateAllLeaves((leaf) => {
-    if (found) return;
-    const v = leaf.view;
-    if (v instanceof MarkdownView) {
-      // @ts-expect-error — `editor.cm` is not part of the public API but is the
-      // standard escape hatch used by editor-extension plugins.
-      const cm = v.editor?.cm as EditorView | undefined;
-      if (cm === view && v.file) found = v.file;
-    }
-  });
-  return found;
 }

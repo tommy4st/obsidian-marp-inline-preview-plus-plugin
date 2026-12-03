@@ -1,28 +1,26 @@
-import { ItemView, MarkdownRenderer, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
+import { MarkdownRenderer, WorkspaceLeaf, setIcon } from 'obsidian';
 import type MarpInlinePreviewPlugin from '../main';
-import { SLIDE_H, SLIDE_W } from '../util/frame';
+import { SLIDE_H, SLIDE_W, type SlideSize } from '../util/frame';
 import { PresentationSession } from './session';
 import {
+  END_OF_DECK_HTML,
   MARP_PRESENTER_VIEW_TYPE,
+  MarpDeckView,
   PresentationTimerState,
-  SlideDeckData,
   createIconButton,
   createSlideIframe,
   formatClockTime,
   formatTime,
   handleBasePresentationKey,
-  initializeDeckSession,
   isEditableElement,
-  isViewInFocus,
-  loadSlideDeck,
   safePaintFrame,
+  syncSlideWrapperSize,
 } from './types';
 
-export class MarpPresenterView extends ItemView {
-  public file: TFile | null = null;
-  public session: PresentationSession | null = null;
-  private deck: SlideDeckData | null = null;
+const END_OF_PRESENTATION_HTML =
+  '<div class="marp-inline-preview"><section style="display:flex;align-items:center;justify-content:center;height:100%;"><p style="color:#888;font-size:36px;">End of Presentation</p></section></div>';
 
+export class MarpPresenterView extends MarpDeckView {
   // Header Elements
   private timerDisplayEl!: HTMLElement;
   private timerToggleBtn!: HTMLElement;
@@ -34,10 +32,13 @@ export class MarpPresenterView extends ItemView {
   private nextIframe!: HTMLIFrameElement;
   private currentSlideWrapper!: HTMLElement;
   private nextSlideWrapper!: HTMLElement;
+  private currentSize: SlideSize = { width: SLIDE_W, height: SLIDE_H };
+  private nextSize: SlideSize = { width: SLIDE_W, height: SLIDE_H };
 
   // Notes Elements
   private notesContainerEl!: HTMLElement;
   private notesFontSize = 18;
+  private notesRenderSeq = 0;
 
   // Nav & Status Buttons
   private prevBtn!: HTMLElement;
@@ -45,13 +46,11 @@ export class MarpPresenterView extends ItemView {
   private blackoutBtn!: HTMLElement;
   private whiteoutBtn!: HTMLElement;
 
-  private unsubs: Array<() => void> = [];
-  private clockInterval: any = null;
+  private clockInterval: ReturnType<typeof setInterval> | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
-  constructor(leaf: WorkspaceLeaf, private plugin: MarpInlinePreviewPlugin) {
-    super(leaf);
-    this.navigation = false;
+  constructor(leaf: WorkspaceLeaf, plugin: MarpInlinePreviewPlugin) {
+    super(leaf, plugin);
   }
 
   getViewType(): string {
@@ -62,27 +61,8 @@ export class MarpPresenterView extends ItemView {
     return this.file ? `Presenter: ${this.file.basename}` : 'Marp Presenter View';
   }
 
-  getIcon(): string {
-    return 'presentation';
-  }
-
-  getState(): Record<string, unknown> {
-    return {
-      filePath: this.file?.path,
-      slideIndex: this.session?.currentSlide ?? 0,
-    };
-  }
-
-  async setState(state: any, _result: any): Promise<void> {
-    if (state?.filePath) {
-      const abstractFile = this.app.vault.getAbstractFileByPath(state.filePath);
-      if (abstractFile instanceof TFile) {
-        await this.loadFile(abstractFile, state.slideIndex ?? 0);
-      }
-    }
-  }
-
   async onOpen(): Promise<void> {
+    this.isClosed = false;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('marp-presenter-view');
@@ -100,20 +80,11 @@ export class MarpPresenterView extends ItemView {
     this.setupPreviewScaling(contentEl);
     this.startWallClock();
 
-    if (this.deck) {
-      this.populateSlideDropdown();
-      this.renderCurrentAndNextSlide();
-      void this.renderSpeakerNotes();
-      this.updateControls();
+    if (this.deck && this.session) {
+      this.onDeckLoaded(this.session);
     }
 
-    const fileModifyRef = this.app.vault.on('modify', async (modifiedFile) => {
-      if (this.file && modifiedFile.path === this.file.path) {
-        await this.reloadDeck();
-      }
-    });
-    this.registerEvent(fileModifyRef);
-
+    this.registerVaultModify();
     contentEl.focus();
   }
 
@@ -121,39 +92,8 @@ export class MarpPresenterView extends ItemView {
     this.cleanup();
   }
 
-  public async loadFile(file: TFile, initialSlideIndex = 0): Promise<void> {
-    this.file = file;
-    await this.reloadDeck(initialSlideIndex);
-  }
-
-  private async reloadDeck(initialSlideIndex?: number): Promise<void> {
-    if (!this.file) return;
-
-    try {
-      const { deck, session } = await initializeDeckSession(
-        this.plugin,
-        this.file,
-        this.session,
-        initialSlideIndex,
-        (s) => this.attachSessionListeners(s),
-      );
-      this.deck = deck;
-      this.session = session;
-
-      this.populateSlideDropdown();
-      this.renderCurrentAndNextSlide();
-      void this.renderSpeakerNotes();
-      this.updateControls();
-    } catch (err) {
-      console.error('[marp-presenter] failed to reload deck', err);
-    }
-  }
-
-  private attachSessionListeners(session = this.session): void {
-    if (!session) return;
-    this.session = session;
-
-    this.unsubs.push(
+  protected attachSessionListeners(session: PresentationSession): void {
+    this.sessionUnsubs.push(
       session.on('slide-change', () => {
         this.renderCurrentAndNextSlide();
         void this.renderSpeakerNotes();
@@ -165,6 +105,15 @@ export class MarpPresenterView extends ItemView {
         this.session = null;
       }),
     );
+  }
+
+  protected onDeckLoaded(session: PresentationSession): void {
+    this.populateSlideDropdown();
+    this.renderCurrentAndNextSlide();
+    void this.renderSpeakerNotes();
+    this.updateControls();
+    this.updateTimerDisplay(session.timer);
+    this.updateBlankButtons(session.getBlank());
   }
 
   private buildHeader(container: HTMLElement): void {
@@ -209,6 +158,7 @@ export class MarpPresenterView extends ItemView {
 
   private buildSlidePreviews(container: HTMLElement): void {
     const leftCol = container.createDiv({ cls: 'marp-presenter-previews-col' });
+    const doc = container.ownerDocument || document;
 
     const createSlideCard = (title: string) => {
       const card = leftCol.createDiv({ cls: 'marp-presenter-slide-card' });
@@ -217,7 +167,7 @@ export class MarpPresenterView extends ItemView {
       const wrapper = viewport.createDiv({ cls: 'marp-presenter-slide-wrapper' });
       wrapper.style.width = `${SLIDE_W}px`;
       wrapper.style.height = `${SLIDE_H}px`;
-      const iframe = createSlideIframe();
+      const iframe = createSlideIframe(false, doc);
       wrapper.appendChild(iframe);
       return { wrapper, iframe };
     };
@@ -291,26 +241,25 @@ export class MarpPresenterView extends ItemView {
     if (!this.deck || !this.session) return;
     const cur = this.session.currentSlide;
 
-    const currentHtml =
-      this.deck.slides[cur] ??
-      '<div class="marp-inline-preview"><section><h1>End of Deck</h1></section></div>';
-    safePaintFrame(this.currentIframe, currentHtml, this.deck.css);
+    const currentHtml = this.deck.slides[cur] ?? END_OF_DECK_HTML;
+    this.currentSize = syncSlideWrapperSize(this.currentSlideWrapper, this.currentIframe, currentHtml);
+    safePaintFrame(this.currentIframe, currentHtml, this.deck.css, () => this.isClosed);
 
     const nextHtml =
-      cur + 1 < this.deck.slides.length
-        ? this.deck.slides[cur + 1]
-        : '<div class="marp-inline-preview"><section style="display:flex;align-items:center;justify-content:center;height:100%;"><p style="color:#888;font-size:36px;">End of Presentation</p></section></div>';
-    safePaintFrame(this.nextIframe, nextHtml, this.deck.css);
+      cur + 1 < this.deck.slides.length ? this.deck.slides[cur + 1] : END_OF_PRESENTATION_HTML;
+    this.nextSize = syncSlideWrapperSize(this.nextSlideWrapper, this.nextIframe, nextHtml);
+    safePaintFrame(this.nextIframe, nextHtml, this.deck.css, () => this.isClosed);
 
     this.applyPreviewScaling();
   }
 
   private async renderSpeakerNotes(): Promise<void> {
-    if (!this.deck || !this.session || !this.file) return;
+    if (!this.deck || !this.session || !this.file || !this.notesContainerEl) return;
+    const seq = ++this.notesRenderSeq;
     const notes = (this.deck.comments[this.session.currentSlide] ?? []).join('\n\n').trim();
 
-    this.notesContainerEl.empty();
     if (!notes) {
+      this.notesContainerEl.empty();
       this.notesContainerEl.createDiv({
         cls: 'marp-presenter-no-notes',
         text: 'No speaker notes for this slide.',
@@ -318,11 +267,16 @@ export class MarpPresenterView extends ItemView {
       return;
     }
 
+    const doc = this.notesContainerEl.ownerDocument || document;
+    const staging = doc.createElement('div');
     try {
-      await MarkdownRenderer.render(this.app, notes, this.notesContainerEl, this.file.path, this);
+      await MarkdownRenderer.render(this.app, notes, staging, this.file.path, this);
     } catch {
-      this.notesContainerEl.setText(notes);
+      staging.textContent = notes;
     }
+    if (seq !== this.notesRenderSeq || this.isClosed) return;
+    this.notesContainerEl.empty();
+    while (staging.firstChild) this.notesContainerEl.appendChild(staging.firstChild);
   }
 
   private adjustNotesFontSize(delta: number): void {
@@ -378,63 +332,41 @@ export class MarpPresenterView extends ItemView {
     this.clockInterval = setInterval(update, 1000);
   }
 
-  public isPopout(): boolean {
-    const doc = this.containerEl.ownerDocument;
-    return doc !== undefined && doc !== document;
-  }
-
-  public isViewInFocus(): boolean {
-    return isViewInFocus(this);
-  }
-
   private setupKeyboardNavigation(container: HTMLElement): void {
     const doc = container.ownerDocument || document;
-
-    const handleKeydown = (e: KeyboardEvent) => {
-      if (isEditableElement(e.target as Element)) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!this.session || !this.isViewInFocus()) return;
+      if (isEditableElement(e.target as Element) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (handleBasePresentationKey(e, this.session)) return;
-
       if (e.key === 'Escape') {
         e.preventDefault();
         this.leaf.detach();
       }
     };
-
-    const onKey = (e: KeyboardEvent) => {
-      if (!this.session) return;
-      if (isEditableElement(e.target as Element)) return;
-      if (!this.isViewInFocus()) return;
-      if ((e as any)._marpHandled) return;
-      (e as any)._marpHandled = true;
-      handleKeydown(e);
-    };
-
-    doc.addEventListener('keydown', onKey);
-    container.addEventListener('keydown', onKey);
-
-    this.unsubs.push(() => {
-      doc.removeEventListener('keydown', onKey);
-      container.removeEventListener('keydown', onKey);
-    });
+    this.listen(doc, 'keydown', onKey);
   }
 
   private applyPreviewScaling(): void {
-    for (const wrapper of [this.currentSlideWrapper, this.nextSlideWrapper]) {
+    const pairs: Array<[HTMLElement | undefined, SlideSize]> = [
+      [this.currentSlideWrapper, this.currentSize],
+      [this.nextSlideWrapper, this.nextSize],
+    ];
+    for (const [wrapper, size] of pairs) {
       const parent = wrapper?.parentElement;
       if (!parent || !wrapper) continue;
       const w = parent.clientWidth;
       const h = parent.clientHeight;
       if (w > 0 && h > 0) {
-        const scale = Math.min(w / SLIDE_W, h / SLIDE_H);
+        const scale = Math.min(w / size.width, h / size.height);
         wrapper.style.transform = `translate(-50%, -50%) scale(${scale})`;
       }
     }
   }
 
   private setupPreviewScaling(container: HTMLElement): void {
+    const viewWin = container.ownerDocument?.defaultView || window;
     this.resizeObserver = new ResizeObserver(() => {
-      requestAnimationFrame(() => this.applyPreviewScaling());
+      viewWin.requestAnimationFrame(() => this.applyPreviewScaling());
     });
     this.resizeObserver.observe(container);
     if (this.currentSlideWrapper?.parentElement) {
@@ -447,15 +379,13 @@ export class MarpPresenterView extends ItemView {
   }
 
   private cleanup(): void {
+    this.notesRenderSeq++;
     if (this.clockInterval) {
       clearInterval(this.clockInterval);
       this.clockInterval = null;
     }
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    for (const unsub of this.unsubs) unsub();
-    this.unsubs = [];
-    this.session?.release();
-    this.session = null;
+    this.releaseBaseResources();
   }
 }

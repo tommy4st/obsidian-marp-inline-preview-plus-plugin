@@ -56,4 +56,17 @@ describe('buildExportHtml', () => {
     expect(html).toContain('class="marp-export-embed"');
     expect(html).toContain('https://example.com/embed/123');
   });
+
+  it('neutralizes </style> breakout, escapes iframe attrs, handles unquoted/empty dims, and blocks javascript: hrefs', () => {
+    const evilCss = 'section { color: red; }</style><script>alert(1)</script><style>';
+    const evilIframe =
+      '<iframe src="javascript:alert(1)" width="" height=315 style=\'color:red" onclick="alert(1)\'></iframe>';
+    const html = buildExportHtml(evilIframe, evilCss);
+    expect(html).not.toContain('</style><script>');
+    expect(html).toContain('<\\/style>');
+    expect(html).not.toContain('href="javascript:');
+    expect(html).not.toContain('onclick="alert(1)"');
+    expect(html).toContain('width:100%');
+    expect(html).toContain('height:315px');
+  });
 });

@@ -2,17 +2,32 @@ import { App, MarkdownView, Menu, Platform, TFile, WorkspaceLeaf } from 'obsidia
 import type MarpInlinePreviewPlugin from '../main';
 import { startPresentation, openPresenterView, hasMultipleScreens } from './service';
 import { openPdfExportModal } from '../export/service';
+import { isMarpFile } from '../marp/frontmatter';
 
-export function isMarpFile(
-  app: App,
-  file: TFile | null | undefined,
-  frontmatter?: Record<string, unknown> | null,
-): boolean {
-  if (!file) return false;
-  const ext = file.extension ?? (file.path?.endsWith('.md') ? 'md' : '');
-  if (ext !== 'md') return false;
-  const fm = frontmatter ?? app.metadataCache.getFileCache(file)?.frontmatter;
-  return fm?.marp === true || fm?.marp === 'true';
+/** Start / presenter / export entries shared by the file, editor and header-button menus. */
+export function addMarpMenuItems(menu: Menu, plugin: MarpInlinePreviewPlugin, file: TFile): void {
+  menu.addItem((item) =>
+    item
+      .setTitle('Start Marp presentation')
+      .setIcon('presentation')
+      .onClick(() => void startPresentation(plugin.app, plugin, file)),
+  );
+  if (hasMultipleScreens()) {
+    menu.addItem((item) =>
+      item
+        .setTitle('Open Marp presenter view')
+        .setIcon('presentation')
+        .onClick(() => void openPresenterView(plugin.app, plugin, file)),
+    );
+  }
+  if (Platform.isDesktop) {
+    menu.addItem((item) =>
+      item
+        .setTitle('Export Marp to PDF...')
+        .setIcon('file-text')
+        .onClick(() => openPdfExportModal(plugin, file)),
+    );
+  }
 }
 
 export class HeaderActionManager {
@@ -64,8 +79,8 @@ export class HeaderActionManager {
 
     actionEl.addClass('marp-view-action-presentation');
     this.actionButtons.set(view, actionEl);
+    this.pruneDisconnected();
     this.createdButtons.add(actionEl);
-
     // Right-click context menu with presentation actions
     actionEl.addEventListener('contextmenu', (evt: MouseEvent) => {
       evt.preventDefault();
@@ -74,46 +89,7 @@ export class HeaderActionManager {
       if (!activeFile || !isMarpFile(this.app, activeFile)) return;
 
       const menu = new Menu();
-      menu.addItem((item) => {
-        item
-          .setTitle('Start Marp presentation')
-          .setIcon('presentation')
-          .onClick(async () => {
-            if (typeof view.save === 'function') {
-              try {
-                await view.save();
-              } catch {}
-            }
-            void startPresentation(this.app, this.plugin, activeFile);
-          });
-      });
-
-      if (hasMultipleScreens()) {
-        menu.addItem((item) => {
-          item
-            .setTitle('Open Marp presenter view')
-            .setIcon('presentation')
-            .onClick(() => {
-              void openPresenterView(this.app, this.plugin, activeFile);
-            });
-        });
-      }
-
-      if (Platform.isDesktop) {
-        menu.addItem((item) => {
-          item
-            .setTitle('Export Marp to PDF...')
-            .setIcon('file-text')
-            .onClick(() => {
-              openPdfExportModal(activeFile, {
-                plugin: this.plugin,
-                engine: this.plugin.engine,
-                themes: this.plugin.themes,
-              });
-            });
-        });
-      }
-
+      addMarpMenuItems(menu, this.plugin, activeFile);
       menu.showAtMouseEvent(evt);
     });
 
@@ -154,9 +130,16 @@ export class HeaderActionManager {
    * Update action buttons across all open workspace leaves.
    */
   updateAll(): void {
+    this.pruneDisconnected();
     this.app.workspace.iterateAllLeaves((leaf) => {
       this.updateLeaf(leaf);
     });
+  }
+
+  private pruneDisconnected(): void {
+    for (const btn of this.createdButtons) {
+      if (!btn.isConnected) this.createdButtons.delete(btn);
+    }
   }
 
   /**

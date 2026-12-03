@@ -14,17 +14,18 @@ import { PLACEHOLDER_CLASS_NAME } from './stage';
  * HTML changed — the iframe behind it gets repainted in place instead.
  */
 export class SlidePlaceholder extends WidgetType {
-  constructor(private index: number) {
+  constructor(private index: number, private aspectRatio = '16 / 9') {
     super();
   }
 
   eq(other: SlidePlaceholder): boolean {
-    return other.index === this.index;
+    return other.index === this.index && other.aspectRatio === this.aspectRatio;
   }
 
   toDOM(): HTMLElement {
     const dom = createDiv({ cls: PLACEHOLDER_CLASS_NAME });
     dom.dataset.slideIndex = String(this.index);
+    if (this.aspectRatio !== '16 / 9') dom.style.aspectRatio = this.aspectRatio;
     return dom;
   }
 }

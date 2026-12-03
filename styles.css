@@ -50,19 +50,6 @@
   background: var(--background-secondary);
 }
 
-.marp-inline-preview-host .marp-inline-preview-scale {
-  display: block;
-  width: 100%;
-  /* Slide aspect ratio is set per-slide via inline style so this is mainly a fallback */
-  aspect-ratio: 16 / 9;
-}
-
-.marp-inline-preview-deck {
-  display: flex;
-  flex-direction: column;
-  gap: 1em;
-  padding: 1em 0;
-}
 
 .marp-inline-preview-error {
   padding: 0.5em 0.75em;

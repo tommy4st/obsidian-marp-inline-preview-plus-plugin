@@ -1,80 +1,53 @@
 import { describe, it, expect } from 'vitest';
-import { findSlideBreaks } from '../src/marp/slides';
+import { Text } from '@codemirror/state';
+import { MarpEngine } from '../src/marp/engine';
+import { renderDeck } from '../src/marp/themes';
+import { injectThemeIfMissing } from '../src/marp/frontmatter';
+import { slideBreaks } from '../src/editor/extension';
 
-describe('findSlideBreaks', () => {
-  it('returns no breaks for content without slide separators', () => {
-    expect(findSlideBreaks('one line\nanother line\n')).toEqual([]);
+// Slide breaks come from Marp's own token map, so the editor agrees with
+// whatever Marp splits on (hr variants, headingDivider, setext headings…).
+const engine = new MarpEngine({ math: false });
+const doc = (src: string) => Text.of(src.split('\n'));
+/** 0-based line numbers of each break, plus the bodyStart offset. */
+function breaksOf(src: string) {
+  const b = slideBreaks(doc(src), engine.renderArray(src).lines);
+  return { lines: b.map((r) => doc(src).lineAt(r.from).number - 1), bodyStart: b.bodyStart };
+}
+
+describe('slideBreaks', () => {
+  it('returns no breaks for a single slide', () => {
+    expect(breaksOf('one line\nanother line\n').lines).toEqual([]);
   });
 
-  it('returns one break per `---` line in body', () => {
-    const src = 'slide one\n\n---\n\nslide two\n\n---\n\nslide three\n';
-    const breaks = findSlideBreaks(src);
-    expect(breaks).toHaveLength(2);
-    expect(breaks.map((b) => b.lineNumber)).toEqual([2, 6]);
-  });
-
-  it('treats the opening and closing `---` of frontmatter as non-breaks', () => {
+  it('skips frontmatter delimiters and reports bodyStart', () => {
     const src = '---\nmarp: true\n---\n\nbody\n\n---\n\nslide two\n';
-    const breaks = findSlideBreaks(src);
-    expect(breaks).toHaveLength(1);
-    expect(breaks[0].lineNumber).toBe(6);
+    expect(breaksOf(src)).toEqual({ lines: [6], bodyStart: src.indexOf('\n\nbody') });
   });
 
-  it('does not require frontmatter to be present', () => {
-    const src = 'no frontmatter at all\n\n---\n\nsecond slide\n';
-    const breaks = findSlideBreaks(src);
-    expect(breaks).toHaveLength(1);
+  it('treats `Text\\n---` as a setext heading, not a break', () => {
+    expect(breaksOf('---\nmarp: true\n---\n\nText\n---\n\nB\n').lines).toEqual([]);
   });
 
-  it('ignores `---` inside ``` fenced code blocks', () => {
-    const src = ['intro', '', '```', '---', '```', '', 'body', '', '---', '', 'next', ''].join('\n');
-    const breaks = findSlideBreaks(src);
-    expect(breaks).toHaveLength(1);
-    expect(breaks[0].lineNumber).toBe(8);
+  it('splits on *** and ___ like Marp', () => {
+    expect(breaksOf('a\n\n***\n\nb\n\n___\n\nc\n').lines).toEqual([2, 6]);
   });
 
-  it('ignores `---` inside ~~~ fenced code blocks', () => {
-    const src = ['~~~yaml', '---', '~~~', '', '---', ''].join('\n');
-    const breaks = findSlideBreaks(src);
-    expect(breaks).toHaveLength(1);
-    expect(breaks[0].lineNumber).toBe(4);
+  it('ignores dividers inside (indented) fences', () => {
+    const src = ['intro', '', '  ```', '---', '  ```', '', '~~~', '---', '~~~', '', '---', '', 'next'].join('\n');
+    expect(breaksOf(src).lines).toEqual([10]);
   });
 
-  it('accepts CRLF line endings', () => {
-    const src = 'one\r\n\r\n---\r\n\r\ntwo\r\n';
-    const breaks = findSlideBreaks(src);
-    expect(breaks).toHaveLength(1);
+  it('follows the headingDivider directive', () => {
+    const src = '---\nmarp: true\nheadingDivider: 2\n---\n\n# A\n\n## B\n\nx\n\n## C\n';
+    expect(breaksOf(src).lines).toEqual([7, 11]);
   });
 
-  it('accepts more than three hyphens', () => {
-    const src = 'a\n\n-----\n\nb\n';
-    const breaks = findSlideBreaks(src);
-    expect(breaks).toHaveLength(1);
-  });
-
-  it('rejects lines like `--` (too short) and `--- text` (non-blank)', () => {
-    const src = ['a', '', '--', '', '--- not a break', '', 'b'].join('\n');
-    expect(findSlideBreaks(src)).toEqual([]);
-  });
-
-  it('returns from/to byte offsets that point at the `---` line', () => {
-    const src = 'one\n---\ntwo\n';
-    const [brk] = findSlideBreaks(src);
-    expect(src.slice(brk.from, brk.to)).toBe('---');
-  });
-
-  it('tracks bodyStart at frontmatter close when frontmatter is present', () => {
-    const src = '---\nmarp: true\n---\n\nslide 1\n---\nslide 2';
-    const breaks = findSlideBreaks(src);
-    expect(breaks.bodyStart).toBe(18);
-    expect(src.slice(0, breaks.bodyStart)).toBe('---\nmarp: true\n---');
-    expect(breaks).toHaveLength(1);
-  });
-
-  it('leaves bodyStart undefined when frontmatter is absent', () => {
-    const src = 'slide 1\n---\nslide 2';
-    const breaks = findSlideBreaks(src);
-    expect(breaks.bodyStart).toBeUndefined();
-    expect(breaks).toHaveLength(1);
+  it('maps lines back onto the source when a .marprc theme is injected', () => {
+    const src = '---\nmarp: true\n---\n\na\n\n---\n\nb\n';
+    const md = injectThemeIfMissing(src, 'gaia');
+    expect(md).not.toBe(src);
+    const deck = renderDeck({} as never, engine, { path: 'a.md' } as never, md, src);
+    expect(slideBreaks(doc(src), deck.lines)).toEqual(slideBreaks(doc(src), engine.renderArray(src).lines));
   });
 });

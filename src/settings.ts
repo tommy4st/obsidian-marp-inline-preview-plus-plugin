@@ -1,20 +1,9 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
-import type MarpInlinePreviewPlugin from "./main";
-import { IMAGE_QUALITY_OPTIONS, type ExportImageQuality } from "./export/types";
+import { App, PluginSettingTab, Setting } from 'obsidian';
+import type MarpInlinePreviewPlugin from './main';
+import { IMAGE_QUALITY_OPTIONS, type ImageQualityPreset } from './export/types';
 
-export type { ExportImageQuality };
-
-export type EditPreviewMaxWidth =
-  | "editor"
-  | "800px"
-  | "1000px"
-  | "full"
-  | "custom";
-
-export type EditPreviewPosition =
-  | "before-divider"
-  | "after-divider"
-  | "top";
+export type EditPreviewMaxWidth = 'editor' | '800px' | '1000px' | 'full' | 'custom';
+export type EditPreviewPosition = 'before-divider' | 'after-divider' | 'top';
 
 export interface MarpSettings {
   editPreview: boolean;
@@ -23,30 +12,41 @@ export interface MarpSettings {
   customEditPreviewWidth: string;
   limitEditPreviewWidth?: boolean;
   readingPreview: boolean;
-  math: "katex" | "off";
+  math: 'katex' | 'off';
+  allowHtml: boolean;
   exportIncludeNotes: boolean;
   exportOpenAfter: boolean;
-  exportImageQuality: ExportImageQuality;
+  exportImageQuality: ImageQualityPreset;
   autoOpenPresenterView: boolean;
   showViewHeaderButton: boolean;
+  laserTrailMs: number;
 }
 
 export const DEFAULT_SETTINGS: MarpSettings = {
   editPreview: true,
-  editPreviewPosition: "before-divider",
-  editPreviewMaxWidth: "editor",
-  customEditPreviewWidth: "800px",
+  editPreviewPosition: 'before-divider',
+  editPreviewMaxWidth: 'editor',
+  customEditPreviewWidth: '800px',
   readingPreview: true,
-  math: "katex",
+  math: 'katex',
+  allowHtml: false,
   exportIncludeNotes: false,
   exportOpenAfter: true,
-  exportImageQuality: "medium",
+  exportImageQuality: 'medium',
   autoOpenPresenterView: false,
   showViewHeaderButton: true,
+  laserTrailMs: 700,
 };
 
-/** Fixed debounce for edit-mode rebuilds. Was tunable via settings; pinned here. */
-export const DEBOUNCE_MS = 300;
+/** CSS max-width for edit-mode previews; '' falls back to the editor line width. */
+export function editPreviewWidth({ editPreviewMaxWidth: w, customEditPreviewWidth }: MarpSettings): string {
+  if (w === 'custom') return customEditPreviewWidth?.trim() ?? '';
+  if (w === 'full') return '100%';
+  return w === 'editor' ? '' : w;
+}
+
+type BooleanKeys<T> = { [K in keyof T]-?: [T[K]] extends [boolean] ? K : never }[keyof T];
+type StringKeys<T> = { [K in keyof T]-?: [T[K]] extends [string] ? K : never }[keyof T];
 
 export class MarpSettingTab extends PluginSettingTab {
   constructor(app: App, private plugin: MarpInlinePreviewPlugin) {
@@ -55,154 +55,164 @@ export class MarpSettingTab extends PluginSettingTab {
 
   display(): void {
     const { containerEl } = this;
+    const { settings } = this.plugin;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "Marp Inline Preview" });
-    containerEl.createEl("p", {
-      text: "Only files with `marp: true` in their YAML frontmatter are processed.",
+    containerEl.createEl('h2', { text: 'Marp Inline Preview' });
+    containerEl.createEl('p', {
+      text: 'Only files with `marp: true` in their YAML frontmatter are processed.',
     });
 
-    new Setting(containerEl)
-      .setName("Inline preview in edit mode")
-      .setDesc("Show slide previews directly in the editor.")
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.editPreview).onChange(async (v) => {
-          this.plugin.settings.editPreview = v;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Preview slide position")
-      .setDesc("Where to position slide previews relative to slide content and dividers in edit mode.")
-      .addDropdown((d) =>
-        d
-          .addOption("before-divider", "Before divider (bottom of slide)")
-          .addOption("after-divider", "After divider (below divider line)")
-          .addOption("top", "Top of slide (above slide content)")
-          .setValue(this.plugin.settings.editPreviewPosition)
-          .onChange(async (v: EditPreviewPosition) => {
-            this.plugin.settings.editPreviewPosition = v;
+    const addToggle = (name: string, desc: string, key: BooleanKeys<MarpSettings>, after?: () => void) =>
+      new Setting(containerEl)
+        .setName(name)
+        .setDesc(desc)
+        .addToggle((t) =>
+          t.setValue(settings[key]).onChange(async (v) => {
+            settings[key] = v;
             await this.plugin.saveSettings();
-            this.plugin.refreshActiveEditors();
+            after?.();
           }),
-      );
+        );
 
-    new Setting(containerEl)
-      .setName("Preview slide maximum width")
-      .setDesc("Maximum width of preview slides in edit mode.")
-      .addDropdown((d) =>
-        d
-          .addOption("editor", "Match editor line width (default)")
-          .addOption("800px", "800px")
-          .addOption("1000px", "1000px")
-          .addOption("full", "Full width (100%)")
-          .addOption("custom", "Custom width...")
-          .setValue(this.plugin.settings.editPreviewMaxWidth)
-          .onChange(async (v: EditPreviewMaxWidth) => {
-            customSetting.settingEl.style.display = v === "custom" ? "" : "none";
-            this.plugin.settings.editPreviewMaxWidth = v;
+    const addDropdown = <K extends StringKeys<MarpSettings>>(
+      name: string,
+      desc: string,
+      key: K,
+      options: ReadonlyArray<readonly [MarpSettings[K], string]>,
+      after?: (value: MarpSettings[K]) => void,
+    ) =>
+      new Setting(containerEl)
+        .setName(name)
+        .setDesc(desc)
+        .addDropdown((d) => {
+          options.forEach(([val, label]) => d.addOption(val, label));
+          d.setValue(settings[key]).onChange(async (v) => {
+            const val = v as MarpSettings[K];
+            settings[key] = val;
             await this.plugin.saveSettings();
-            this.plugin.refreshActiveEditors();
-          }),
-      );
+            after?.(val);
+          });
+        });
 
-    const customSetting = new Setting(containerEl)
-      .setName("Custom maximum width")
-      .setDesc("Specify any CSS width (e.g. 850px, 50rem, 75%).")
+    addToggle('Inline preview in edit mode', 'Show slide previews directly in the editor.', 'editPreview', () =>
+      this.plugin.refreshActiveEditors(),
+    );
+
+    addDropdown(
+      'Preview slide position',
+      'Where to position slide previews relative to slide content and dividers in edit mode.',
+      'editPreviewPosition',
+      [
+        ['before-divider', 'Before divider (bottom of slide)'],
+        ['after-divider', 'After divider (below divider line)'],
+        ['top', 'Top of slide (above slide content)'],
+      ],
+      () => this.plugin.refreshActiveEditors(),
+    );
+
+    let customSetting!: Setting;
+    addDropdown(
+      'Preview slide maximum width',
+      'Maximum width of preview slides in edit mode.',
+      'editPreviewMaxWidth',
+      [
+        ['editor', 'Match editor line width (default)'],
+        ['800px', '800px'],
+        ['1000px', '1000px'],
+        ['full', 'Full width (100%)'],
+        ['custom', 'Custom width...'],
+      ],
+      (v) => {
+        customSetting.settingEl.style.display = v === 'custom' ? '' : 'none';
+        this.plugin.refreshActiveEditors();
+      },
+    );
+
+    customSetting = new Setting(containerEl)
+      .setName('Custom maximum width')
+      .setDesc('Specify any CSS width (e.g. 850px, 50rem, 75%).')
       .addText((text) =>
         text
-          .setPlaceholder("e.g. 850px")
-          .setValue(this.plugin.settings.customEditPreviewWidth)
+          .setPlaceholder('e.g. 850px')
+          .setValue(settings.customEditPreviewWidth)
           .onChange(async (v) => {
-            this.plugin.settings.customEditPreviewWidth = v;
+            settings.customEditPreviewWidth = v;
             await this.plugin.saveSettings();
             this.plugin.refreshActiveEditors();
           }),
       );
+    customSetting.settingEl.style.display = settings.editPreviewMaxWidth === 'custom' ? '' : 'none';
 
-    customSetting.settingEl.style.display =
-      this.plugin.settings.editPreviewMaxWidth === "custom" ? "" : "none";
+    addToggle(
+      'Full preview in reading mode',
+      'Replace the rendered markdown with the full Marp deck.',
+      'readingPreview',
+      () => this.plugin.refreshActiveReadingViews(),
+    );
+
+    addDropdown(
+      'Math rendering',
+      'KaTeX is bundled. Disable to skip math entirely.',
+      'math',
+      [
+        ['katex', 'KaTeX'],
+        ['off', 'Off'],
+      ],
+      () => this.plugin.rebuildEngine(),
+    );
+
+    addToggle(
+      'Allow HTML',
+      'Render raw HTML in slides (e.g. YouTube <iframe> embeds, like `marp --html`). Off by default: only Marp safe tags are kept. Scripts in slides are blocked by CSP.',
+      'allowHtml',
+      () => this.plugin.rebuildEngine(),
+    );
+
+    containerEl.createEl('h3', { text: 'PDF Export' });
+
+    addToggle(
+      'Include presenter notes',
+      'Add presenter notes as PDF sticky note annotations by default.',
+      'exportIncludeNotes',
+    );
+    addToggle(
+      'Open PDF after export',
+      'Open the exported PDF in Obsidian by default after completion.',
+      'exportOpenAfter',
+    );
+    addDropdown(
+      'Default image quality / DPI',
+      'Optimize raster image resolution and compression to reduce PDF file size.',
+      'exportImageQuality',
+      IMAGE_QUALITY_OPTIONS,
+    );
+
+    containerEl.createEl('h3', { text: 'Presentation' });
+
+    addToggle(
+      'Auto-open presenter view',
+      'Automatically open the Presenter View in an Obsidian tab when starting a presentation.',
+      'autoOpenPresenterView',
+    );
+    addToggle(
+      'Show presentation button in note header',
+      'Show a button next to the reading/editing switcher to start the presentation.',
+      'showViewHeaderButton',
+      () => this.plugin.headerActions?.updateAll(),
+    );
 
     new Setting(containerEl)
-      .setName("Full preview in reading mode")
-      .setDesc("Replace the rendered markdown with the full Marp deck.")
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.readingPreview).onChange(async (v) => {
-          this.plugin.settings.readingPreview = v;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Math rendering")
-      .setDesc("KaTeX is bundled. Disable to skip math entirely.")
-      .addDropdown((d) =>
-        d
-          .addOption("katex", "KaTeX")
-          .addOption("off", "Off")
-          .setValue(this.plugin.settings.math)
-          .onChange(async (v: "katex" | "off") => {
-            this.plugin.settings.math = v;
+      .setName('Laser pointer trail length')
+      .setDesc('How long the laser trail stays visible, in milliseconds. Applies to the next presentation.')
+      .addSlider((s) =>
+        s
+          .setLimits(100, 3000, 100)
+          .setDynamicTooltip()
+          .setValue(settings.laserTrailMs)
+          .onChange(async (v) => {
+            settings.laserTrailMs = v;
             await this.plugin.saveSettings();
-            this.plugin.rebuildEngine();
           }),
-      );
-
-    containerEl.createEl("h3", { text: "PDF Export" });
-
-    new Setting(containerEl)
-      .setName("Include presenter notes")
-      .setDesc("Add presenter notes as PDF sticky note annotations by default.")
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.exportIncludeNotes).onChange(async (v) => {
-          this.plugin.settings.exportIncludeNotes = v;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Open PDF after export")
-      .setDesc("Open the exported PDF in Obsidian by default after completion.")
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.exportOpenAfter).onChange(async (v) => {
-          this.plugin.settings.exportOpenAfter = v;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Default image quality / DPI")
-      .setDesc("Optimize raster image resolution and compression to reduce PDF file size.")
-      .addDropdown((d) => {
-        IMAGE_QUALITY_OPTIONS.forEach(([val, label]) => d.addOption(val, label));
-        d.setValue(this.plugin.settings.exportImageQuality)
-          .onChange(async (v: ExportImageQuality) => {
-            this.plugin.settings.exportImageQuality = v;
-            await this.plugin.saveSettings();
-          });
-      });
-
-    containerEl.createEl("h3", { text: "Presentation" });
-
-    new Setting(containerEl)
-      .setName("Auto-open presenter view")
-      .setDesc("Automatically open the Presenter View in an Obsidian tab when starting a presentation.")
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.autoOpenPresenterView).onChange(async (v) => {
-          this.plugin.settings.autoOpenPresenterView = v;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("Show presentation button in note header")
-      .setDesc("Show a button next to the reading/editing switcher to start the presentation.")
-      .addToggle((t) =>
-        t.setValue(this.plugin.settings.showViewHeaderButton).onChange(async (v) => {
-          this.plugin.settings.showViewHeaderButton = v;
-          await this.plugin.saveSettings();
-          this.plugin.headerActions?.updateAll();
-        }),
       );
   }
 }

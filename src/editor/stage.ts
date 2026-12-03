@@ -18,7 +18,7 @@
 // viewport-culling events without ever re-creating an iframe.
 
 import type { EditorView } from '@codemirror/view';
-import { createBaseIframe, paintFrame, SLIDE_W, SLIDE_H } from '../util/frame';
+import { createBaseIframe, paintFrame, parseSlideSize, SLIDE_W, SLIDE_H, type SlideSize } from '../util/frame';
 
 const STAGE_CLASS = 'marp-slide-stage';
 const PLACEHOLDER_CLASS = 'marp-slide-placeholder';
@@ -30,11 +30,13 @@ type IframePosition = { x: number; y: number; w: number };
 export class SlideStage {
   private container: HTMLElement;
   private iframes: HTMLIFrameElement[] = [];
-  private lastPainted: SlideContent[] = [];
+  private sizes: SlideSize[] = [];
+  private lastPainted: Array<SlideContent | undefined> = [];
   private repositionScheduled = false;
 
   constructor(private view: EditorView) {
-    this.container = document.createElement('div');
+    const doc = view.dom?.ownerDocument || document;
+    this.container = doc.createElement('div');
     this.container.className = STAGE_CLASS;
     view.scrollDOM.appendChild(this.container);
   }
@@ -42,7 +44,9 @@ export class SlideStage {
   destroy(): void {
     this.container.remove();
     this.iframes = [];
+    this.sizes = [];
     this.lastPainted = [];
+    this.repositionScheduled = false;
   }
 
   /**
@@ -59,13 +63,22 @@ export class SlideStage {
     }
     while (this.iframes.length > slides.length) {
       this.iframes.pop()?.remove();
+      this.sizes.pop();
       this.lastPainted.pop();
     }
     for (let i = 0; i < slides.length; i++) {
+      const size = parseSlideSize(slides[i].html);
+      const prevSize = this.sizes[i];
+      if (!prevSize || prevSize.width !== size.width || prevSize.height !== size.height) {
+        this.sizes[i] = size;
+        this.iframes[i].style.width = `${size.width}px`;
+        this.iframes[i].style.height = `${size.height}px`;
+      }
       const prev = this.lastPainted[i];
       if (prev && prev.html === slides[i].html && prev.css === slides[i].css) continue;
-      paintFrame(this.iframes[i], slides[i].html, slides[i].css);
-      this.lastPainted[i] = slides[i];
+      if (paintFrame(this.iframes[i], slides[i].html, slides[i].css)) {
+        this.lastPainted[i] = slides[i];
+      }
     }
   }
 
@@ -115,18 +128,17 @@ export class SlideStage {
         iframe.style.visibility = 'hidden';
         continue;
       }
-      const scale = pos.w / SLIDE_W;
+      const width = this.sizes[i]?.width ?? SLIDE_W;
+      const scale = pos.w / width;
       iframe.style.transform = `translate(${pos.x}px, ${pos.y}px) scale(${scale})`;
       iframe.style.visibility = 'visible';
     }
   }
 
   private createIframe(): HTMLIFrameElement {
-    const iframe = createBaseIframe();
-    // Fixed 1280×720 intrinsic viewport, scaled to placeholder width via
-    // transform — keeps vh/vw inside the slide resolving the same as a
-    // standalone Marp document. transform-origin top-left so translate +
-    // scale compose cleanly.
+    const iframe = createBaseIframe(this.view.dom?.ownerDocument || document);
+    // Intrinsic viewport scaled to placeholder width via transform — keeps vh/vw
+    // inside the slide resolving the same as a standalone Marp document.
     iframe.style.cssText =
       'position:absolute;top:0;left:0;display:block;border:0;background:transparent;' +
       `color-scheme:light dark;width:${SLIDE_W}px;height:${SLIDE_H}px;` +

@@ -47,10 +47,26 @@ export type MountedDeck = {
 const CONTAINER_CLASS = 'marp-inline-preview';
 const SLIDE_HOST_CLASS = 'marp-inline-preview-host';
 
-// Marp's default slide is 1280×720 (16:9). We rely on this for the iframe's
-// intrinsic dimensions and the scale factor we apply.
+// Marp's default slide is 1280×720 (16:9). Used as fallback when viewBox is absent.
 export const SLIDE_W = 1280;
 export const SLIDE_H = 720;
+
+export type SlideSize = { width: number; height: number };
+
+const MARPIT_SVG_TAG_RE = /<svg\b[^>]*\bdata-marpit-svg\b[^>]*>/i;
+const VIEWBOX_RE = /\bviewBox=["'][\d.]+\s+[\d.]+\s+([\d.]+)\s+([\d.]+)["']/i;
+
+/** Extract intrinsic slide dimensions from Marp's `<svg data-marpit-svg viewBox="0 0 W H">`. */
+export function parseSlideSize(slideHtml: string): SlideSize {
+  const svgTag = MARPIT_SVG_TAG_RE.exec(slideHtml)?.[0];
+  const m = svgTag ? VIEWBOX_RE.exec(svgTag) : null;
+  if (m) {
+    const width = Number(m[1]);
+    const height = Number(m[2]);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  return { width: SLIDE_W, height: SLIDE_H };
+}
 
 const OVERRIDE_CSS = `
 html, body { margin: 0; padding: 0; background: transparent; }
@@ -62,10 +78,41 @@ svg[data-marpit-svg] {
 }
 `;
 
-const sizedIframes = new WeakSet<HTMLIFrameElement>();
 const initializedDocs = new WeakSet<Document>();
+const iframeSizes = new WeakMap<HTMLIFrameElement, SlideSize>();
+const pendingPaints = new WeakMap<HTMLIFrameElement, { html: string; css: string }>();
+const targetToIframe = new WeakMap<Element, HTMLIFrameElement>();
+const windowObservers = new WeakMap<Window, ResizeObserver>();
 
 const THEME_STYLE_SELECTOR = 'style[data-role="theme"]';
+
+function getWindowResizeObserver(win: Window): ResizeObserver {
+  let obs = windowObservers.get(win);
+  if (!obs) {
+    const RO = (win as unknown as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver ?? ResizeObserver;
+    obs = new RO((entries) => {
+      win.requestAnimationFrame(() => {
+        for (const entry of entries) {
+          const iframe = targetToIframe.get(entry.target);
+          if (iframe?.isConnected) applyFrameLayout(iframe);
+        }
+      });
+    });
+    windowObservers.set(win, obs);
+  }
+  return obs;
+}
+
+function syncIframeIntrinsicSize(iframe: HTMLIFrameElement, slideHtml: string): SlideSize {
+  const size = parseSlideSize(slideHtml);
+  const prev = iframeSizes.get(iframe);
+  if (!prev || prev.width !== size.width || prev.height !== size.height) {
+    iframeSizes.set(iframe, size);
+    iframe.style.width = `${size.width}px`;
+    iframe.style.height = `${size.height}px`;
+  }
+  return size;
+}
 
 // Exported for the editor's persistent-iframe stage; reading-mode mountSlide /
 // mountDeck use this internally via mountSlide below.
@@ -73,12 +120,22 @@ export function paintFrame(iframe: HTMLIFrameElement, slideHtml: string, css: st
   const doc = iframe.contentDocument;
   if (!doc || !doc.body) return false;
   if (!initializedDocs.has(doc)) {
+    // Block scripts inside the slide document itself (stopping XSS/Electron RCE via
+    // allow-scripts + allow-same-origin), while leaving cross-origin child embeds
+    // (e.g. YouTube iframes) free to run their own scripts.
+    const csp = doc.createElement('meta');
+    csp.setAttribute('http-equiv', 'Content-Security-Policy');
+    csp.setAttribute('content', "script-src 'none'");
+    doc.head.appendChild(csp);
+
     const base = doc.createElement('base');
     base.setAttribute('target', '_blank');
     doc.head.appendChild(base);
+
     const themeStyle = doc.createElement('style');
     themeStyle.setAttribute('data-role', 'theme');
     doc.head.appendChild(themeStyle);
+
     const overrideStyle = doc.createElement('style');
     overrideStyle.textContent = OVERRIDE_CSS;
     doc.head.appendChild(overrideStyle);
@@ -93,8 +150,8 @@ export function paintFrame(iframe: HTMLIFrameElement, slideHtml: string, css: st
 export const SLIDE_IFRAME_SANDBOX =
   'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms allow-presentation';
 
-export function createBaseIframe(): HTMLIFrameElement {
-  const iframe = document.createElement('iframe');
+export function createBaseIframe(doc: Document = document): HTMLIFrameElement {
+  const iframe = doc.createElement('iframe');
   iframe.setAttribute('sandbox', SLIDE_IFRAME_SANDBOX);
   iframe.setAttribute('allow', 'autoplay; fullscreen; picture-in-picture; encrypted-media');
   iframe.setAttribute('allowfullscreen', '');
@@ -106,7 +163,7 @@ export function createBaseIframe(): HTMLIFrameElement {
 function ensureIframe(host: HTMLElement): HTMLIFrameElement {
   let iframe = host.querySelector(':scope > iframe') as HTMLIFrameElement | null;
   if (iframe) return iframe;
-  iframe = createBaseIframe();
+  iframe = createBaseIframe(host.ownerDocument || document);
   iframe.setAttribute('loading', 'eager');
   // Fixed intrinsic dimensions — see header comment. `transform-origin` keeps
   // the scaled iframe anchored to the host's top-left so it occupies the
@@ -132,12 +189,14 @@ export function mountSlide(
   css: string,
 ): MountedFrame {
   const iframe = ensureIframe(host);
+  syncIframeIntrinsicSize(iframe, slideHtml);
+  const payload = { html: slideHtml, css };
+  pendingPaints.set(iframe, payload);
   if (!paintFrame(iframe, slideHtml, css)) {
-    // CM6 hands toDOM() a detached host, so iframe.contentDocument is null
-    // until the host is spliced into the editor. Microtasks drain after CM6
-    // commits its DOM updates but before the next paint — so the user
-    // never sees a blank frame.
-    queueMicrotask(() => paintFrame(iframe, slideHtml, css));
+    // A detached host has no contentDocument yet; retry once the caller has attached it.
+    queueMicrotask(() => {
+      if (pendingPaints.get(iframe) === payload) paintFrame(iframe, payload.html, payload.css);
+    });
   }
   applyFrameLayout(iframe);
   ensureSizeObserver(iframe);
@@ -157,9 +216,10 @@ export function mountDeck(
   // Tear down any per-slide hosts from a previous render.
   host.querySelectorAll(`:scope > .${SLIDE_HOST_CLASS}`).forEach((n) => n.remove());
 
+  const doc = host.ownerDocument || document;
   const iframes: HTMLIFrameElement[] = [];
   for (const slideHtml of slides) {
-    const slideHost = document.createElement('div');
+    const slideHost = doc.createElement('div');
     slideHost.className = SLIDE_HOST_CLASS;
     host.appendChild(slideHost);
     const { iframe } = mountSlide(slideHost, slideHtml, css);
@@ -169,40 +229,30 @@ export function mountDeck(
 }
 
 /**
- * Size the iframe's intrinsic dimensions to the slide's natural 1280×720
- * (so `vh`/`vw` inside resolve to slide-relative values) and visually scale
- * it via CSS transform to fit the host's current width. The host's height is
- * set to the post-scale box so the surrounding document allocates the right
- * amount of space.
+ * Size the iframe's intrinsic dimensions to the slide's natural size (default 1280×720,
+ * or parsed from viewBox e.g. 960×720 for 4:3) and visually scale it via CSS transform
+ * to fit the host's current width.
  */
 export function applyFrameLayout(iframe: HTMLIFrameElement): void {
   const host = iframe.parentElement;
   const hostW = host?.clientWidth || iframe.clientWidth || 0;
   if (hostW === 0) return;
 
-  iframe.style.height = `${SLIDE_H}px`;
-  const scale = hostW / SLIDE_W;
+  const { width, height } = iframeSizes.get(iframe) ?? { width: SLIDE_W, height: SLIDE_H };
+  const scale = hostW / width;
   iframe.style.transform = `scale(${scale})`;
 
-  if (host) host.style.height = `${SLIDE_H * scale}px`;
+  if (host) host.style.height = `${height * scale}px`;
 }
 
 /**
- * Re-run the layout whenever the iframe's host box changes size.
- * Necessary because the first call can happen before layout — the host's
- * width is 0 at construction time, so we defer until the ResizeObserver
- * fires the initial measurement, and we keep watching for pane-resizes.
+ * Re-run the layout whenever the iframe's host box changes size, sharing one
+ * ResizeObserver per window and using that window's rAF (popout-safe).
  */
 function ensureSizeObserver(iframe: HTMLIFrameElement): void {
-  if (sizedIframes.has(iframe)) return;
-  sizedIframes.add(iframe);
   const target = iframe.parentElement ?? iframe;
-  // Defer the layout write to the next animation frame. applyFrameLayout
-  // writes back into the observed element's box (host height + iframe
-  // transform), so running it synchronously inside the ResizeObserver
-  // callback can race with the current delivery cycle and produce
-  // "ResizeObserver loop completed with undelivered notifications" warnings
-  // on Android WebView. requestAnimationFrame moves the write out of the
-  // observation loop without changing user-visible behavior.
-  new ResizeObserver(() => requestAnimationFrame(() => applyFrameLayout(iframe))).observe(target);
+  if (targetToIframe.get(target) === iframe) return;
+  targetToIframe.set(target, iframe);
+  const win = iframe.ownerDocument?.defaultView || window;
+  getWindowResizeObserver(win).observe(target);
 }

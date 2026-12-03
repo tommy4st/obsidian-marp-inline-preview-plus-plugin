@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
 import { describe, it, expect } from 'vitest';
-import { findSlideBreaks } from '../src/marp/slides';
-import { createSlideDecorations, resolveFile } from '../src/editor/extension';
-import { MarkdownView, TFile } from 'obsidian';
+import { Text } from '@codemirror/state';
+import { MarpEngine } from '../src/marp/engine';
+import { createSlideDecorations, isNestedEditorView, slideBreaks } from '../src/editor/extension';
 import type { EditorView } from '@codemirror/view';
 import type { DecorationSet } from '@codemirror/view';
+
+const engine = new MarpEngine({ math: false });
+const findSlideBreaks = (src: string) => slideBreaks(Text.of(src.split('\n')), engine.renderArray(src).lines);
 
 function collectWidgets(decorations: DecorationSet, docLength: number) {
   const widgets: { from: number; to: number; index: number; side: number }[] = [];
@@ -116,40 +119,21 @@ describe('createSlideDecorations', () => {
   });
 });
 
-describe('resolveFile', () => {
-  it('returns null for nested editor views inside table cells or canvas nodes', () => {
-    const tableCell = document.createElement('td');
-    const cellEditorDom = document.createElement('div');
-    tableCell.appendChild(cellEditorDom);
+describe('isNestedEditorView', () => {
+  const viewIn = (parent: HTMLElement) => {
+    const dom = document.createElement('div');
+    parent.appendChild(dom);
+    return { dom } as unknown as EditorView;
+  };
 
-    const fakeCellView = { dom: cellEditorDom } as unknown as EditorView;
-    const fakeApp = {
-      workspace: {
-        iterateAllLeaves: () => {},
-        getActiveFile: () => new TFile(),
-      },
-    } as any;
-
-    expect(resolveFile(fakeApp, fakeCellView)).toBeNull();
+  it('detects editors inside table cells and canvas nodes', () => {
+    expect(isNestedEditorView(viewIn(document.createElement('td')))).toBe(true);
+    const canvas = document.createElement('div');
+    canvas.className = 'canvas-node';
+    expect(isNestedEditorView(viewIn(canvas))).toBe(true);
   });
 
-  it('resolves the file for the root editor matching MarkdownView.editor.cm', () => {
-    const file = new TFile();
-    const rootDom = document.createElement('div');
-    const rootEditorView = { dom: rootDom } as unknown as EditorView;
-
-    const fakeView = new MarkdownView({} as any);
-    fakeView.file = file;
-    fakeView.editor = { cm: rootEditorView };
-
-    const fakeApp = {
-      workspace: {
-        iterateAllLeaves: (cb: (leaf: any) => void) => {
-          cb({ view: fakeView });
-        },
-      },
-    } as any;
-
-    expect(resolveFile(fakeApp, rootEditorView)).toBe(file);
+  it('accepts the root editor', () => {
+    expect(isNestedEditorView(viewIn(document.createElement('div')))).toBe(false);
   });
 });

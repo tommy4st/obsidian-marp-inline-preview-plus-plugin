@@ -1,17 +1,7 @@
-export const normalizePath = (p: string): string => {
-  const s = p.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-  const parts = s.split('/');
-  const resolved: string[] = [];
-  for (const part of parts) {
-    if (part === '.' || part === '') continue;
-    if (part === '..') {
-      if (resolved.length > 0) resolved.pop();
-    } else {
-      resolved.push(part);
-    }
-  }
-  return resolved.join('/');
-};
+// Match real Obsidian's normalizePath: normalize slashes and trim leading/trailing
+// slashes, without collapsing `.` or `..` segments.
+export const normalizePath = (p: string): string =>
+  p.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^\/+|\/+$/g, '') || '/';
 export class TFile {}
 export class App {}
 export class Modal {
@@ -244,6 +234,30 @@ export class Setting {
       },
     };
     cb(toggleComponent);
+    return this;
+  }
+  addSlider(cb: (slider: any) => any): this {
+    const input = document.createElement('input');
+    input.type = 'range';
+    this.controlEl.appendChild(input);
+    let changeCb: ((v: number) => any) | null = null;
+    input.addEventListener('input', () => changeCb?.(Number(input.value)));
+    const slider: any = {
+      setLimits: (min: number, max: number, step: number) => {
+        Object.assign(input, { min: String(min), max: String(max), step: String(step) });
+        return slider;
+      },
+      setDynamicTooltip: () => slider,
+      setValue: (v: number) => {
+        input.value = String(v);
+        return slider;
+      },
+      onChange: (fn: (v: number) => any) => {
+        changeCb = fn;
+        return slider;
+      },
+    };
+    cb(slider);
     return this;
   }
   addDropdown(cb: (dropdown: any) => any): this {

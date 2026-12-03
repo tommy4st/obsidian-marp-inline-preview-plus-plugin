@@ -71,6 +71,7 @@ describe('MarpPresentationView and MarpPresenterView', () => {
           html: ['<section><h1>Slide 1</h1></section>', '<section><h1>Slide 2</h1></section>'],
           css: '/* marp css */',
           comments: [['Speaker note for slide 1'], []],
+          lines: [[0, 3], [4, 5]],
         }),
       },
     };
@@ -200,13 +201,14 @@ describe('MarpPresentationView and MarpPresenterView', () => {
       const counter = view.contentEl.querySelector('.marp-presentation-hud-counter');
       expect(counter?.textContent).toBe('Slide 1 / 2');
 
-      // Dispatch ArrowRight keydown
-      view.contentEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
+      // Dispatch ArrowRight keydown (bubbles to the document listener)
+      document.body.appendChild(view.containerEl);
+      view.contentEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
       expect(view.session?.currentSlide).toBe(1);
       expect(counter?.textContent).toBe('Slide 2 / 2');
 
       // Dispatch 'b' keydown for blackout
-      view.contentEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'b' }));
+      view.contentEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true }));
       expect(view.session?.isBlackout).toBe(true);
       const overlay = view.contentEl.querySelector('.marp-presentation-blank-overlay');
       expect(overlay?.classList.contains('is-blackout')).toBe(true);
@@ -217,6 +219,7 @@ describe('MarpPresentationView and MarpPresenterView', () => {
       expect(hud?.classList.contains('is-visible')).toBe(true);
 
       // Clean up
+      view.containerEl.remove();
       await view.onClose();
     });
 
@@ -650,6 +653,66 @@ describe('MarpPresentationView and MarpPresenterView', () => {
       expect(hasMultipleScreens()).toBe(true);
 
       (window as any).require = originalRequire;
+    });
+  });
+
+  describe('Security & state sync regressions', () => {
+    it('blocks javascript: links in presentation view while allowing https:', async () => {
+      const leaf = createMockLeaf(app);
+      const view = new MarpPresentationView(leaf as any, mockPlugin as any);
+      document.body.appendChild(view.containerEl);
+      await view.onOpen();
+      await view.loadFile(mockFile as any, 0);
+
+      const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+      try {
+        (view as any).openLink('javascript:alert(1)');
+        (view as any).openLink('file:///etc/passwd');
+        expect(openSpy).not.toHaveBeenCalled();
+
+        (view as any).openLink('https://example.com');
+        expect(openSpy).toHaveBeenCalledWith('https://example.com', '_blank');
+      } finally {
+        openSpy.mockRestore();
+        view.containerEl.remove();
+        await view.onClose();
+      }
+    });
+
+    it('syncs initial blackout and timer state when presenter joins an active session', async () => {
+      const existing = PresentationSession.getOrCreate('test.md', 2);
+      existing.toggleBlackout();
+      existing.timer.elapsedSeconds = 65;
+
+      const leaf = createMockLeaf(app);
+      const view = new MarpPresenterView(leaf as any, mockPlugin as any);
+      await view.onOpen();
+      await view.loadFile(mockFile as any, 0);
+
+      expect(view.contentEl.querySelector('.marp-presenter-timer-text')?.textContent).toBe('00:01:05');
+      const blackBtn = Array.from(view.contentEl.querySelectorAll('.marp-presenter-toggle-btn')).find((el) =>
+        el.textContent?.includes('Black'),
+      );
+      expect(blackBtn?.classList.contains('is-active')).toBe(true);
+
+      await view.onClose();
+      existing.release();
+    });
+
+    it('isViewInFocus returns false for an inactive .workspace-leaf when activeLeaf is unset', () => {
+      const leaf = createMockLeaf(app);
+      leaf.containerEl.classList.add('workspace-leaf');
+      app.workspace.activeLeaf = null;
+      const view = new MarpPresentationView(leaf as any, mockPlugin as any);
+      leaf.containerEl.appendChild(view.containerEl);
+      document.body.appendChild(leaf.containerEl);
+      try {
+        expect(isViewInFocus(view as any)).toBe(false);
+        leaf.containerEl.classList.add('mod-active');
+        expect(isViewInFocus(view as any)).toBe(true);
+      } finally {
+        leaf.containerEl.remove();
+      }
     });
   });
 });

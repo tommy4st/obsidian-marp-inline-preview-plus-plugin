@@ -41,12 +41,12 @@ npm run ci                # check:types → build → test → test:bundle (PR-e
 
 ## Adding source code
 
-- `src/marp/` — Marp wrapper (engine, theme resolution, frontmatter, slide breaks, presenter notes comments)
+- `src/marp/` — Marp wrapper (engine, theme resolution + `renderDeck` pipeline, frontmatter/`isMarpFile`). Slide breaks come from Marp's own token map (`renderArray().lines`), never a hand-rolled parser
 - `src/editor/` — CodeMirror 6 extension + persistent iframe stage. Anti-flicker invariants live in `stage.ts syncSlides()` and `util/frame.ts paintFrame()` — touch carefully and run L3 + L4.
 - `src/reading/` — Markdown post-processor (overlay + MutationObserver re-mount)
 - `src/export/` — In-app vector PDF export (Chromium printToPDF via Electron webview, pdf-lib presenter note annotations, pre-print canvas image DPI optimization)
 - `src/presentation/` — Full-screen presentation mode: `presentationView.ts` (audience window), `presenterView.ts` (speaker window with notes), `session.ts` (state machine), `headerAction.ts` (toolbar ribbon), `laserPointer.ts` (canvas laser overlay; its toggle button lives in the audience HUD), `service.ts`, `types.ts`
-- `src/util/` — `frame.ts` (iframe mount/paint), `hash.ts` (FNV-1a), `debounce.ts`, `images.ts`
+- `src/util/` — `frame.ts` (iframe mount/paint), `images.ts`
 
 ## Versions to keep pinned
 

@@ -8,51 +8,59 @@ import { App, TFile, normalizePath } from 'obsidian';
 
 const ABS_OR_DATA = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 
-function isHtmlEscaped(s: string): boolean {
-  return /&(amp|lt|gt|quot|#\d+);/.test(s);
-}
+const HTML_ENTITIES: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&apos;': "'",
+  '&#34;': '"',
+  '&#39;': "'",
+};
 
 function decodeAttr(s: string): string {
-  if (!isHtmlEscaped(s)) return s;
-  return s
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+  return s.replace(/&(?:amp|lt|gt|quot|apos|#34|#39);/g, (m) => HTML_ENTITIES[m] ?? m);
+}
+
+/**
+ * Resolve a vault-relative path (including `.` and `..` segments) against `baseDir`.
+ * Real Obsidian's `normalizePath` does not collapse `.` or `..`, so resolve them first.
+ */
+export function resolveVaultPath(baseDir: string, relPath: string): string {
+  const combined = relPath.startsWith('/') ? relPath.slice(1) : baseDir ? `${baseDir}/${relPath}` : relPath;
+  const parts: string[] = [];
+  for (const part of combined.replace(/\\/g, '/').split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  return normalizePath(parts.join('/'));
 }
 
 function resolveOne(rawSrc: string, sourcePath: string, app: App): string {
-  if (!rawSrc) return rawSrc;
-  if (ABS_OR_DATA.test(rawSrc) || rawSrc.startsWith('#')) return rawSrc;
+  if (!rawSrc || ABS_OR_DATA.test(rawSrc) || rawSrc.startsWith('#')) return rawSrc;
 
   let linkpath = decodeAttr(rawSrc);
-  // Marp passes the value through markdown-it's URL encoder; decode once so
-  // paths with spaces or unicode resolve.
   try {
     linkpath = decodeURIComponent(linkpath);
   } catch {
     // not a valid URI component — fall through with the raw string
   }
 
-  // Strip any fragment / query suffix (e.g. foo.svg#frag, foo.png?w=10)
+  // Preserve any #fragment (e.g. SVG sprite icons.svg#logo) while stripping query/fragment for vault lookup.
+  const hashIdx = linkpath.indexOf('#');
+  const fragment = hashIdx >= 0 ? linkpath.slice(hashIdx) : '';
   const stripped = linkpath.replace(/[?#].*$/, '');
 
-  // First, try resolving as a vault path relative to the slide note. This
-  // handles `./foo.png`, `../attachments/foo.png`, and `attachments/foo.png`
-  // — the standard markdown-relative cases.
   const lastSlash = sourcePath.lastIndexOf('/');
   const sourceDir = lastSlash >= 0 ? sourcePath.slice(0, lastSlash) : '';
-  const candidate = stripped.startsWith('/')
-    ? normalizePath(stripped.slice(1))
-    : normalizePath(sourceDir ? `${sourceDir}/${stripped}` : stripped);
+  const candidate = resolveVaultPath(sourceDir, stripped);
   const direct = app.vault.getAbstractFileByPath(candidate);
-  if (direct instanceof TFile) return app.vault.adapter.getResourcePath(direct.path);
+  if (direct instanceof TFile) return app.vault.adapter.getResourcePath(direct.path) + fragment;
 
-  // Fall back to Obsidian's link resolver, which handles bare basenames
-  // (e.g. `![](image.png)` when the file lives elsewhere in the vault).
+  // Fall back to Obsidian's link resolver for bare basenames.
   const file = app.metadataCache.getFirstLinkpathDest(stripped, sourcePath);
-  if (file) return app.vault.adapter.getResourcePath(file.path);
+  if (file) return app.vault.adapter.getResourcePath(file.path) + fragment;
 
   return rawSrc;
 }
@@ -62,26 +70,21 @@ const STYLE_ATTR_RE = /\b(style|data-background-image)\s*=\s*(["'])([\s\S]*?)\2/
 const ATTR_CSS_URL_RE = /\burl\(\s*(?:(&quot;|&#34;|&apos;|&#39;|["'])(.*?)\1|([^)"'\s]+))\s*\)/gi;
 const RAW_CSS_URL_RE = /\burl\(\s*(?:(["'])(.*?)\1|([^)"'\s]+))\s*\)/gi;
 
-function rewriteStyleUrls(html: string, sourcePath: string, app: App): string {
-  return html.replace(
-    STYLE_ATTR_RE,
-    (_: string, attrName: string, quote: string, content: string) => {
-      const rewritten = content.replace(
-        ATTR_CSS_URL_RE,
-        (
-          fullMatch: string,
-          urlQuote: string | undefined,
-          qSrc: string | undefined,
-          uSrc: string | undefined,
-        ) => {
-          const raw = (urlQuote ? qSrc! : uSrc!).trim();
-          const resolved = resolveOne(raw, sourcePath, app);
-          if (resolved === raw) return fullMatch;
-          const q = urlQuote || '&quot;';
-          return `url(${q}${resolved}${q})`;
-        },
-      );
-      return `${attrName}=${quote}${rewritten}${quote}`;
+function replaceCssUrlMatches(
+  input: string,
+  re: RegExp,
+  defaultQuote: string,
+  sourcePath: string,
+  app: App,
+): string {
+  return input.replace(
+    re,
+    (fullMatch: string, urlQuote: string | undefined, qSrc: string | undefined, uSrc: string | undefined) => {
+      const raw = (urlQuote ? qSrc! : uSrc!).trim();
+      const resolved = resolveOne(raw, sourcePath, app);
+      if (resolved === raw) return fullMatch;
+      const q = urlQuote || defaultQuote;
+      return `url(${q}${resolved}${q})`;
     },
   );
 }
@@ -94,15 +97,16 @@ function rewriteStyleUrls(html: string, sourcePath: string, app: App): string {
  * data: URIs are passed through untouched.
  */
 export function rewriteImageSrcs(html: string, sourcePath: string, app: App): string {
-  let out = html.replace(
+  const withMedia = html.replace(
     MEDIA_SRC_RE,
-    (_: string, prefix: string, quote: string, src: string) => {
-      const resolved = resolveOne(src, sourcePath, app);
-      return `${prefix}${quote}${resolved}${quote}`;
-    },
+    (_: string, prefix: string, quote: string, src: string) =>
+      `${prefix}${quote}${resolveOne(src, sourcePath, app)}${quote}`,
   );
-  out = rewriteStyleUrls(out, sourcePath, app);
-  return out;
+  return withMedia.replace(
+    STYLE_ATTR_RE,
+    (_: string, attrName: string, quote: string, content: string) =>
+      `${attrName}=${quote}${replaceCssUrlMatches(content, ATTR_CSS_URL_RE, '&quot;', sourcePath, app)}${quote}`,
+  );
 }
 
 /**
@@ -111,19 +115,5 @@ export function rewriteImageSrcs(html: string, sourcePath: string, app: App): st
  */
 export function rewriteCssUrls(css: string, sourcePath: string, app: App): string {
   if (!css || !css.includes('url(')) return css;
-  return css.replace(
-    RAW_CSS_URL_RE,
-    (
-      fullMatch: string,
-      quote: string | undefined,
-      qSrc: string | undefined,
-      uSrc: string | undefined,
-    ) => {
-      const raw = (quote ? qSrc! : uSrc!).trim();
-      const resolved = resolveOne(raw, sourcePath, app);
-      if (resolved === raw) return fullMatch;
-      const q = quote || '"';
-      return `url(${q}${resolved}${q})`;
-    },
-  );
+  return replaceCssUrlMatches(css, RAW_CSS_URL_RE, '"', sourcePath, app);
 }

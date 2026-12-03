@@ -1,5 +1,4 @@
 export type ImageQualityPreset = 'original' | 'high' | 'medium' | 'low';
-export type ExportImageQuality = ImageQualityPreset;
 
 export const IMAGE_QUALITY_OPTIONS: ReadonlyArray<readonly [ImageQualityPreset, string]> = [
   ['original', 'Original (No compression)'],

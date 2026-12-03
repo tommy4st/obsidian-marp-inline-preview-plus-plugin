@@ -140,14 +140,9 @@ export async function startPresentation(
   let leaf: WorkspaceLeaf;
 
   if (Platform.isDesktop) {
-    const initData: WorkspaceWindowInitData = otherBounds ?? {
-      x: window.screenX ?? 0,
-      y: window.screenY ?? 0,
-      size: {
-        width: window.screen.width,
-        height: window.screen.height,
-      },
-    };
+    const { width, height } = window.screen;
+    const b = otherBounds ?? { x: window.screenX ?? 0, y: window.screenY ?? 0, width, height };
+    const initData: WorkspaceWindowInitData = { x: b.x, y: b.y, size: { width: b.width, height: b.height } };
     leaf = app.workspace.openPopoutLeaf(initData);
   } else {
     // Mobile fallback: open in tab
@@ -165,22 +160,8 @@ export async function startPresentation(
 
   app.workspace.setActiveLeaf(leaf, { focus: true });
 
-  const presView = leaf.view as MarpPresentationView;
-  if (presView) {
-    if (typeof presView.enterFullscreen === 'function') {
-      void presView.enterFullscreen();
-    }
-    const doc = presView.containerEl?.ownerDocument;
-    doc?.defaultView?.focus();
-    presView.contentEl?.focus();
-    setTimeout(() => {
-      doc?.defaultView?.focus();
-      presView.contentEl?.focus();
-      if (typeof presView.enterFullscreen === 'function') {
-        void presView.enterFullscreen();
-      }
-    }, 150);
-  }
+  // onOpen already requested fullscreen; ask again now that the leaf is active (retries on desktop).
+  void (leaf.view as MarpPresentationView).enterFullscreen?.();
 
   // If user configured to automatically open presenter view in an Obsidian tab
   if (plugin.settings.autoOpenPresenterView) {

@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { MarkdownView, WorkspaceLeaf, TFile, Menu, Platform } from 'obsidian';
-import { HeaderActionManager, isMarpFile } from '../src/presentation/headerAction';
+import { HeaderActionManager } from '../src/presentation/headerAction';
+import { isMarpFile } from '../src/marp/frontmatter';
 import * as service from '../src/presentation/service';
 import * as exportService from '../src/export/service';
 

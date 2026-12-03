@@ -17,7 +17,7 @@ Only files whose YAML frontmatter contains `marp: true` are touched. Everything 
 - **Zero-external-dependency PDF export on desktop** — exports vector PDFs with slide dimensions, optional presenter note annotations, and configurable image DPI downsampling presets without requiring Chrome or external CLI tools.
 - **Configurable edit preview position & width** — place previews before the divider, after the divider, or at the top of the slide; configure maximum width (match editor line width, 800px, 1000px, full width 100%, or custom CSS dimensions).
 - **Vault images & background support** — vault-relative paths in Markdown images (`![](...)`), Marp background images (`![bg](...)`), and custom stylesheet URLs are automatically rewritten to Obsidian resource URLs.
-- **Custom theme support** through `.marprc.yml` (vault-root, with a fallback to the slide file's folder), plus the standard frontmatter `theme:` directive.
+- **Custom theme support** through `.marprc.yml` (the nearest one to the slide file, up to the vault root), plus the standard frontmatter `theme:` directive.
 - **Bundled KaTeX math** — no network roundtrips, no broken formulae offline.
 - **Encapsulated styles** — Marp's per-slide CSS is mounted inside Shadow DOM, so it can't leak into Obsidian's own UI.
 - **Pluggable settings** — configure edit/reading previews, preview position and width, math rendering, PDF export options, and presentation defaults from Settings.
@@ -54,7 +54,7 @@ Save the file. Switch between edit and reading mode to see the previews.
 
 ## Custom themes via `.marprc.yml`
 
-Place a `.marprc.yml` at the vault root (preferred) or next to your slide file:
+Place a `.marprc.yml` next to your slide file or in any parent folder up to the vault root; the nearest one wins (like Marp CLI):
 
 ```yaml
 themeSet:
@@ -63,6 +63,8 @@ theme: my-theme
 ```
 
 Each entry in `themeSet` is a vault-relative path resolved against the `.marprc.yml` location. The plugin reads those CSS files via the Obsidian Vault API (no Node `fs`), so it works on mobile too. Your CSS must have a header comment such as `/* @theme my-theme */` to be selectable by name.
+
+Edits to an existing `.marprc.yml` and to theme CSS files are picked up automatically. After *creating* a new `.marprc.yml`, run **Refresh Marp previews** once (Obsidian does not report dotfile changes).
 
 Slides can opt in per-file via frontmatter:
 
@@ -137,6 +139,7 @@ Present your slide deck directly within Obsidian or across dual monitors with a 
 - **Custom maximum width** — specify any CSS width (e.g. `850px`, `50rem`, `75%`) when "Custom width..." is chosen.
 - **Full preview in reading mode** — toggle the full deck render in reading mode.
 - **Math rendering** — `KaTeX` (bundled) or `Off`.
+- **Allow HTML** — render raw HTML in slides, like `marp --html` (default off). When off, only Marp's safe tags such as `<br>` are kept. Keep it off if you open decks from untrusted sources, because raw HTML can run scripts in the preview.
 
 ### PDF Export
 - **Include presenter notes** — add presenter notes as PDF sticky note annotations by default.
@@ -146,6 +149,7 @@ Present your slide deck directly within Obsidian or across dual monitors with a 
 ### Presentation
 - **Auto-open presenter view** — automatically open the Presenter View in an Obsidian tab when starting a presentation (Desktop only).
 - **Show presentation button in note header** — show a button next to the reading/editing switcher to start the presentation.
+- **Laser pointer trail length** — how long the laser trail stays visible (100–3000 ms, default 700 ms).
 
 ### Commands
 - `Marp: Refresh Marp previews` — forces a full reload of previews and custom themes.
@@ -278,15 +282,14 @@ src/
 │   ├── headerAction.ts  Markdown view header presentation button + context menu
 │   ├── laserPointer.ts  Ephemeral laser pointer canvas overlay
 │   ├── service.ts       Launch orchestration & multi-display window management
-│   ├── session.ts       Bidirectional state synchronization & event bus
+│   ├── session.ts       Shared presentation state & event bus
 │   ├── presentationView.ts Fullscreen audience display view & HUD
 │   ├── presenterView.ts Speaker dashboard (notes, timer, upcoming slide)
 │   └── types.ts         Presentation state & view interfaces
 ├── marp/
-│   ├── engine.ts        Marp Core wrapper (themes, render helpers, comments)
+│   ├── engine.ts        Marp Core wrapper (themes, render, slide line maps)
 │   ├── frontmatter.ts   Frontmatter extraction & marp directive validation
-│   ├── themes.ts        .marprc.yml discovery and theme registration
-│   └── slides.ts        Slide-break detection (frontmatter & fence aware)
+│   └── themes.ts        .marprc.yml discovery, theme registration, renderDeck pipeline
 ├── reading/
 │   └── postProcessor.ts MarkdownPostProcessor that replaces the preview section
 ├── editor/
@@ -294,9 +297,7 @@ src/
 │   ├── stage.ts         Persistent iframe stage container
 │   └── widget.ts        Block widget declarations
 └── util/
-    ├── debounce.ts
     ├── frame.ts         Iframe mounting and layout helpers
-    ├── hash.ts          FNV-1a hash
     └── images.ts        Vault asset path & CSS background rewriting
 ```
 

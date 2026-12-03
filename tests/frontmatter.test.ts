@@ -40,4 +40,11 @@ describe('injectThemeIfMissing', () => {
     expect(out).toContain('theme: crlf');
     expect(out).toContain('marp: true');
   });
+
+  it('handles empty frontmatter and quotes YAML-special theme names', () => {
+    expect(injectThemeIfMissing('---\n---\n\n# slide', 'my:theme')).toBe('---\ntheme: "my:theme"\n---\n\n# slide');
+    expect(injectThemeIfMissing('---\nmarp: true\ntitle: ---bar\n---\n\n# slide', 'clean')).toContain(
+      'title: ---bar\ntheme: clean\n---',
+    );
+  });
 });

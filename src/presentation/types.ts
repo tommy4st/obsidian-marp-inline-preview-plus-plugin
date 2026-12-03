@@ -1,28 +1,18 @@
-import { ItemView, TFile, setIcon } from 'obsidian';
+import { ItemView, TFile, WorkspaceLeaf, setIcon } from 'obsidian';
 import type MarpInlinePreviewPlugin from '../main';
-import { resolveThemeAndMd } from '../marp/themes';
-import { rewriteCssUrls, rewriteImageSrcs } from '../util/images';
-import { SLIDE_H, SLIDE_W, createBaseIframe, paintFrame } from '../util/frame';
+import { renderDeck, resolveThemeAndMd } from '../marp/themes';
+import { SLIDE_H, SLIDE_W, createBaseIframe, paintFrame, parseSlideSize, type SlideSize } from '../util/frame';
 import { PresentationSession } from './session';
 
 export const MARP_PRESENTATION_VIEW_TYPE = 'marp-presentation-view';
 export const MARP_PRESENTER_VIEW_TYPE = 'marp-presenter-view';
 
-export const PRESENTATION_CHANNEL_NAME = 'obsidian-marp-presentation-sync';
+export const END_OF_DECK_HTML = '<div class="marp-inline-preview"><section><h1>End of Deck</h1></section></div>';
 
 export interface PresentationTimerState {
   isRunning: boolean;
   elapsedSeconds: number;
   startedAt: number | null;
-}
-
-export interface PresentationState {
-  filePath: string;
-  currentSlide: number;
-  totalSlides: number;
-  isBlackout: boolean;
-  isWhiteout: boolean;
-  timer: PresentationTimerState;
 }
 
 export interface SlideDeckData {
@@ -32,58 +22,175 @@ export interface SlideDeckData {
   title?: string;
 }
 
-export type PresentationMessage =
-  | { type: 'NAVIGATE'; filePath: string; slideIndex: number }
-  | { type: 'TIMER_CONTROL'; action: 'start' | 'pause' | 'reset' }
-  | { type: 'SET_BLANK'; blank: 'none' | 'black' | 'white' }
-  | { type: 'SYNC_REQUEST' }
-  | { type: 'SYNC_RESPONSE'; state: PresentationState };
-
-export function safePaintFrame(iframe: HTMLIFrameElement, html: string, css: string): void {
+export function safePaintFrame(
+  iframe: HTMLIFrameElement,
+  html: string,
+  css: string,
+  isCancelled?: () => boolean,
+): void {
+  if (isCancelled?.()) return;
   if (!paintFrame(iframe, html, css)) {
     // Retry on the iframe's own window: the presentation may live in a popout,
     // and the main window's rAF is throttled to ~1Hz while that popout covers it.
     const win = iframe.ownerDocument?.defaultView || window;
     win.requestAnimationFrame(() => {
+      if (isCancelled?.()) return;
       if (!paintFrame(iframe, html, css)) {
-        setTimeout(() => paintFrame(iframe, html, css), 60);
+        setTimeout(() => {
+          if (!isCancelled?.()) paintFrame(iframe, html, css);
+        }, 60);
       }
     });
   }
 }
 
+export function syncSlideWrapperSize(
+  wrapper: HTMLElement,
+  iframe: HTMLIFrameElement,
+  slideHtml: string,
+): SlideSize {
+  const size = parseSlideSize(slideHtml);
+  wrapper.style.width = `${size.width}px`;
+  wrapper.style.height = `${size.height}px`;
+  iframe.style.width = `${size.width}px`;
+  iframe.style.height = `${size.height}px`;
+  return size;
+}
+
 export async function loadSlideDeck(plugin: MarpInlinePreviewPlugin, file: TFile): Promise<SlideDeckData> {
   const src = await plugin.app.vault.cachedRead(file);
   const fm = plugin.app.metadataCache.getFileCache(file)?.frontmatter;
-  const { md } = await resolveThemeAndMd(plugin.themes, file, src, fm);
-  const rendered = plugin.engine.renderArray(md);
+  const md = await resolveThemeAndMd(plugin.themes, file, src, fm);
   return {
-    slides: rendered.html.map((h) => rewriteImageSrcs(h, file.path, plugin.app)),
-    css: rewriteCssUrls(rendered.css, file.path, plugin.app),
-    comments: rendered.comments,
+    ...renderDeck(plugin.app, plugin.engine, file, md),
     title: typeof fm?.title === 'string' ? fm.title : file.basename,
   };
 }
 
-export async function initializeDeckSession(
-  plugin: MarpInlinePreviewPlugin,
-  file: TFile,
-  existingSession: PresentationSession | null,
-  initialSlideIndex?: number,
-  onAttach?: (session: PresentationSession) => void,
-): Promise<{ deck: SlideDeckData; session: PresentationSession }> {
-  const deck = await loadSlideDeck(plugin, file);
-  let session = existingSession;
-  if (!session) {
-    session = PresentationSession.getOrCreate(file.path, deck.slides.length);
-    if (initialSlideIndex !== undefined && initialSlideIndex >= 0) {
-      session.goTo(initialSlideIndex, false);
-    }
-    if (onAttach) onAttach(session);
-  } else {
-    session.setTotalSlides(deck.slides.length);
+/**
+ * Shared base class for Audience Presentation View and Speaker Presenter View.
+ * Centralizes state persistence, popout window helpers, listener tracking,
+ * and race-safe deck/session lifecycle management.
+ */
+export abstract class MarpDeckView extends ItemView {
+  public file: TFile | null = null;
+  public session: PresentationSession | null = null;
+  protected deck: SlideDeckData | null = null;
+  protected unsubs: Array<() => void> = [];
+  protected sessionUnsubs: Array<() => void> = [];
+  protected isClosed = false;
+  private reloadSeq = 0;
+
+  constructor(leaf: WorkspaceLeaf, protected plugin: MarpInlinePreviewPlugin) {
+    super(leaf);
+    this.navigation = false;
   }
-  return { deck, session };
+
+  getIcon(): string {
+    return 'presentation';
+  }
+
+  getState(): Record<string, unknown> {
+    return {
+      filePath: this.file?.path,
+      slideIndex: this.session?.currentSlide ?? 0,
+    };
+  }
+
+  async setState(state: any, _result?: any): Promise<void> {
+    if (!state?.filePath) return;
+    const abstractFile = this.app.vault.getAbstractFileByPath(state.filePath);
+    if (abstractFile instanceof TFile) {
+      await this.loadFile(abstractFile, state.slideIndex ?? 0);
+    }
+  }
+
+  public async loadFile(file: TFile, initialSlideIndex = 0): Promise<void> {
+    this.file = file;
+    await this.reloadDeck(initialSlideIndex);
+  }
+
+  public isPopout(): boolean {
+    const doc = this.containerEl?.ownerDocument;
+    return doc !== undefined && doc !== document;
+  }
+
+  public isViewInFocus(): boolean {
+    return isViewInFocus(this);
+  }
+
+  protected get viewWindow(): Window {
+    return (this.contentEl?.ownerDocument?.defaultView || window) as Window;
+  }
+
+  /** Add a listener and push its remover onto `unsubs` for cleanup. */
+  protected listen(
+    target: EventTarget,
+    type: string,
+    handler: EventListener,
+    options?: AddEventListenerOptions,
+  ): void {
+    target.addEventListener(type, handler, options);
+    this.unsubs.push(() => target.removeEventListener(type, handler, options));
+  }
+
+  protected registerVaultModify(): void {
+    this.registerEvent(
+      this.app.vault.on('modify', (modifiedFile) => {
+        if (this.file && modifiedFile.path === this.file.path) {
+          void this.reloadDeck();
+        }
+      }),
+    );
+  }
+
+  protected abstract attachSessionListeners(session: PresentationSession): void;
+  protected abstract onDeckLoaded(session: PresentationSession): void;
+
+  protected async reloadDeck(initialSlideIndex?: number): Promise<void> {
+    const file = this.file;
+    if (!file || this.isClosed) return;
+    const seq = ++this.reloadSeq;
+
+    try {
+      const deck = await loadSlideDeck(this.plugin, file);
+      if (seq !== this.reloadSeq || this.isClosed || this.file?.path !== file.path) return;
+
+      // Release old session if switching to a different file.
+      if (this.session && this.session.filePath !== file.path) {
+        this.detachSession();
+      }
+
+      if (!this.session) {
+        const session = PresentationSession.getOrCreate(file.path, deck.slides.length);
+        if (initialSlideIndex !== undefined && initialSlideIndex >= 0 && initialSlideIndex !== session.currentSlide) {
+          session.goTo(initialSlideIndex);
+        }
+        this.session = session;
+        this.attachSessionListeners(session);
+      } else {
+        this.session.setTotalSlides(deck.slides.length);
+      }
+
+      this.deck = deck;
+      this.onDeckLoaded(this.session);
+    } catch (err) {
+      console.error(`[${this.getViewType()}] failed to reload deck`, err);
+    }
+  }
+
+  protected detachSession(): void {
+    for (const unsub of this.sessionUnsubs.splice(0)) unsub();
+    this.session?.release();
+    this.session = null;
+  }
+
+  protected releaseBaseResources(): void {
+    this.isClosed = true;
+    this.reloadSeq++;
+    for (const unsub of this.unsubs.splice(0)) unsub();
+    this.detachSession();
+  }
 }
 
 export function handleBasePresentationKey(e: KeyboardEvent, session: PresentationSession | null): boolean {
@@ -128,8 +235,8 @@ export function handleBasePresentationKey(e: KeyboardEvent, session: Presentatio
  * videos in the slide work, and get `allow-scripts` because nested embeds
  * (e.g. YouTube iframes) inherit the sandbox and need scripts to play.
  */
-export function createSlideIframe(interactive = false): HTMLIFrameElement {
-  const iframe = createBaseIframe();
+export function createSlideIframe(interactive = false, doc: Document = document): HTMLIFrameElement {
+  const iframe = createBaseIframe(doc);
   iframe.style.cssText =
     `width:${SLIDE_W}px;height:${SLIDE_H}px;border:0;display:block;background:transparent;` +
     (interactive ? '' : 'pointer-events:none;');
@@ -198,14 +305,11 @@ export function isViewInFocus(view: {
   }
 
   // 3. If focus is directly on or inside this view's container, it is in focus
-  if (
-    view.containerEl &&
-    (view.containerEl.contains(doc.activeElement) ||
-      doc.activeElement === view.containerEl ||
-      (view.contentEl && doc.activeElement === view.contentEl))
-  ) {
+  if (view.containerEl && doc.activeElement && view.containerEl.contains(doc.activeElement)) {
     return true;
   }
+
+  const activeLeaf = (view.app?.workspace as any)?.activeLeaf ?? (view.app?.workspace as any)?.getActiveLeaf?.();
 
   // 4. Popout window scenario
   const isPopout = typeof view.isPopout === 'function' ? view.isPopout() : doc !== document;
@@ -213,7 +317,6 @@ export function isViewInFocus(view: {
     if (view.containerEl && view.containerEl.offsetParent === null && !view.containerEl.classList?.contains('mod-active')) {
       return false;
     }
-    const activeLeaf = (view.app?.workspace as any)?.activeLeaf ?? (view.app?.workspace as any)?.getActiveLeaf?.();
     if (activeLeaf && view.leaf && activeLeaf !== view.leaf) {
       return false;
     }
@@ -221,21 +324,18 @@ export function isViewInFocus(view: {
   }
 
   // 5. Main window / tab scenario:
-  const activeLeaf = (view.app?.workspace as any)?.activeLeaf ?? (view.app?.workspace as any)?.getActiveLeaf?.();
   if (activeLeaf && view.leaf) {
     return activeLeaf === view.leaf;
   }
 
   // Fallback: check mod-active CSS class on the leaf container
-  const leafEl = view.containerEl?.closest?.('.workspace-leaf') || view.leaf?.containerEl;
-  if (leafEl?.classList?.contains('mod-active')) {
-    return true;
+  const leafEl =
+    view.containerEl?.closest?.('.workspace-leaf') ||
+    (view.leaf?.containerEl?.classList?.contains('workspace-leaf') ? view.leaf.containerEl : null);
+  if (leafEl) {
+    return Boolean(leafEl.classList?.contains('mod-active'));
   }
 
-  // If no activeLeaf or mod-active is found (e.g. minimal test environment), fallback to true
-  if (!activeLeaf && !leafEl?.classList?.contains('mod-active')) {
-    return true;
-  }
-
-  return false;
+  // No activeLeaf and no leaf container (e.g. minimal unit-test DOM)
+  return !activeLeaf;
 }

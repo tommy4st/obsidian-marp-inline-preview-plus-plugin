@@ -1,6 +1,7 @@
 import { Marp } from '@marp-team/marp-core';
 
-export type EngineOptions = { math: 'katex' | false };
+/** `html: true` passes all raw HTML through; otherwise Marp's safe allowlist applies (like Marp CLI without --html). */
+export type EngineOptions = { math: 'katex' | false; html?: boolean };
 
 const CONTAINER_CLASS = 'marp-inline-preview';
 
@@ -9,13 +10,21 @@ function build(opts: EngineOptions): Marp {
     container: { tag: 'div', class: CONTAINER_CLASS },
     inlineSVG: true,
     script: false,
-    html: true,
+    html: opts.html || undefined,
     math: opts.math,
     // Convert :memo: → 📝 as native unicode; leave existing unicode emoji as-is.
     // No Twemoji CDN fetch in either case.
     emoji: { shortcode: true, unicode: false },
   });
 }
+
+export type RenderResult = {
+  html: string[];
+  css: string;
+  comments: string[][];
+  /** Per slide, Marp's [startLine, endLine) source map (0-based). For slides > 0 startLine is the divider. */
+  lines: [number, number][];
+};
 
 export class MarpEngine {
   private marp: Marp;
@@ -38,13 +47,12 @@ export class MarpEngine {
     }
   }
 
-  render(markdown: string): { html: string; css: string; comments: string[][] } {
-    const { html, css, comments } = this.marp.render(markdown, { htmlAsArray: false });
-    return { html: html as string, css, comments: (comments as string[][]) ?? [] };
-  }
-
-  renderArray(markdown: string): { html: string[]; css: string; comments: string[][] } {
+  renderArray(markdown: string): RenderResult {
     const { html, css, comments } = this.marp.render(markdown, { htmlAsArray: true });
-    return { html: html as string[], css, comments: (comments as string[][]) ?? [] };
+    // ponytail: lastSlideTokens is protected Marpit API; it is the only source of Marp's own slide split.
+    const slideTokens = (this.marp as unknown as { lastSlideTokens?: { type: string; map: [number, number] | null }[][] })
+      .lastSlideTokens ?? [];
+    const lines = slideTokens.map((t): [number, number] => t.find((tok) => tok.type === 'marpit_slide_open')?.map ?? [0, 0]);
+    return { html: html as string[], css, comments: (comments as string[][]) ?? [], lines };
   }
 }

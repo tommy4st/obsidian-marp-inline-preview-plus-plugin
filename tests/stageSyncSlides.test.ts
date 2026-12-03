@@ -134,4 +134,19 @@ describe('SlideStage.syncSlides — flicker prevention contract', () => {
     stage.destroy();
     expect(view.scrollDOM.querySelector('.marp-slide-stage')).toBeNull();
   });
+
+  it('retries painting on the next sync when paintFrame returns false (unready iframe)', () => {
+    const stage = new SlideStage(makeView());
+    paintFrameSpy.mockReturnValueOnce(false);
+    stage.syncSlides([slide('<svg>a</svg>')]);
+    expect(paintFrameSpy).toHaveBeenCalledTimes(1);
+
+    // Same content must be retried because the first paint failed.
+    stage.syncSlides([slide('<svg>a</svg>')]);
+    expect(paintFrameSpy).toHaveBeenCalledTimes(2);
+
+    // Once paint succeeds, identical content is skipped.
+    stage.syncSlides([slide('<svg>a</svg>')]);
+    expect(paintFrameSpy).toHaveBeenCalledTimes(2);
+  });
 });

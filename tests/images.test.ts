@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { rewriteImageSrcs, rewriteCssUrls } from '../src/util/images';
+import { rewriteImageSrcs, rewriteCssUrls, resolveVaultPath } from '../src/util/images';
 import { MarpEngine } from '../src/marp/engine';
 import { TFile, normalizePath } from './obsidian-stub';
 
@@ -225,6 +225,32 @@ describe('images url rewrite', () => {
 
       expect(s1).toContain('background-image:url(&quot;app://local/attachments/test-image.svg?1710000000&quot;)');
       expect(s2).toContain('<img src="app://local/attachments/photo.jpg?1710000000" alt="inline" />');
+    });
+  });
+
+  describe('resolveVaultPath, entity decoding, and fragments', () => {
+    it('resolves ./, ../, and vault-root paths independently of normalizePath', () => {
+      expect(resolveVaultPath('slides/sub', '../attachments/a.png')).toBe('slides/attachments/a.png');
+      expect(resolveVaultPath('slides', './local.png')).toBe('slides/local.png');
+      expect(resolveVaultPath('slides', '/root.png')).toBe('root.png');
+    });
+
+    it('preserves SVG #fragment suffixes and decodes &apos; without double-unescaping &amp;', () => {
+      const files = {
+        'slides/icons.svg': 'app://local/slides/icons.svg?1',
+        'slides/a&lt;b.png': 'app://local/slides/a&lt;b.png?1',
+        "slides/bob's.png": "app://local/slides/bob's.png?1",
+      };
+      const localApp = makeMockApp(files);
+      expect(rewriteImageSrcs('<img src="icons.svg#logo" />', 'slides/deck.md', localApp)).toBe(
+        '<img src="app://local/slides/icons.svg?1#logo" />',
+      );
+      expect(rewriteImageSrcs('<img src="a&amp;lt;b.png" />', 'slides/deck.md', localApp)).toBe(
+        '<img src="app://local/slides/a&lt;b.png?1" />',
+      );
+      expect(rewriteImageSrcs('<img src="bob&apos;s.png" />', 'slides/deck.md', localApp)).toBe(
+        '<img src="app://local/slides/bob\'s.png?1" />',
+      );
     });
   });
 });

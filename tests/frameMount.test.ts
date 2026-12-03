@@ -15,7 +15,7 @@
 // L4 in a real Electron renderer. This file's job is DOM-structure only.
 
 import { describe, it, expect, beforeEach } from 'vitest';
-import { mountDeck, mountSlide, paintFrame, SLIDE_W, SLIDE_H, SLIDE_IFRAME_SANDBOX } from '../src/util/frame';
+import { mountDeck, mountSlide, paintFrame, parseSlideSize, SLIDE_W, SLIDE_H, SLIDE_IFRAME_SANDBOX } from '../src/util/frame';
 
 const flushMicrotasks = () => Promise.resolve();
 
@@ -151,5 +151,26 @@ describe('paintFrame', () => {
     const nestedIframe = iframe.contentDocument?.querySelector('iframe');
     expect(nestedIframe).not.toBeNull();
     expect(nestedIframe?.getAttribute('src')).toBe('about:blank');
+  });
+
+  it('injects CSP script-src none while preserving allow-scripts for nested embeds', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const { iframe } = mountSlide(host, '<svg data-marpit-svg viewBox="0 0 1280 720"></svg>', '');
+    const csp = iframe.contentDocument?.head.querySelector('meta[http-equiv="Content-Security-Policy"]');
+    expect(csp?.getAttribute('content')).toBe("script-src 'none'");
+    expect(iframe.getAttribute('sandbox')).toContain('allow-scripts');
+  });
+
+  it('parses dynamic slide viewBox dimensions (e.g. 4:3) and sizes the iframe', () => {
+    const html43 = '<svg data-marpit-svg="" viewBox="0 0 960 720"><foreignObject></foreignObject></svg>';
+    expect(parseSlideSize(html43)).toEqual({ width: 960, height: 720 });
+    expect(parseSlideSize('<div>no svg</div>')).toEqual({ width: SLIDE_W, height: SLIDE_H });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const { iframe } = mountSlide(host, html43, '');
+    expect(iframe.style.width).toBe('960px');
+    expect(iframe.style.height).toBe('720px');
   });
 });
